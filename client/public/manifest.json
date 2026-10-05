@@ -2,14 +2,14 @@
   "name": "Open Skies",
   "short_name": "Open Skies",
   "description": "An original space-survival adventure across the Wanderlight system.",
-  "start_url": "/",
+  "start_url": "./",
   "display": "fullscreen",
   "orientation": "landscape",
   "background_color": "#02070d",
   "theme_color": "#06101b",
   "icons": [
     {
-      "src": "/media/app-icon_150c026d.png",
+      "src": "media/app-icon_150c026d.png",
       "sizes": "1024x1024",
       "type": "image/png",
       "purpose": "any maskable"
