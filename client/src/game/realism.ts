@@ -8,6 +8,8 @@ import type { Camera } from "@babylonjs/core/Cameras/camera";
 import { DirectionalLight } from "@babylonjs/core/Lights/directionalLight";
 import { ShadowGenerator } from "@babylonjs/core/Lights/Shadows/shadowGenerator";
 import { Constants } from "@babylonjs/core/Engines/constants";
+import { Effect } from "@babylonjs/core/Materials/effect";
+import { ShaderMaterial } from "@babylonjs/core/Materials/shaderMaterial";
 import { FresnelParameters } from "@babylonjs/core/Materials/fresnelParameters";
 import { ImageProcessingConfiguration } from "@babylonjs/core/Materials/imageProcessingConfiguration";
 import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
@@ -108,6 +110,8 @@ export function pbr(scene: Scene, name: string, albedo: Color3, options: Surface
   mat.roughness = options.roughness ?? 0.6;
   mat.emissiveColor = options.emissive ?? Color3.Black();
   mat.alpha = options.alpha ?? 1;
+  // Engines, lamps and the sun can all light a scene at once.
+  mat.maxSimultaneousLights = 8;
   if (options.clearCoat) {
     mat.clearCoat.isEnabled = true;
     mat.clearCoat.intensity = options.clearCoat;
@@ -191,6 +195,75 @@ function normalTexture(scene: Scene, url: string, strength: number, uScale: numb
   return texture;
 }
 
+const nebulaCache = new WeakMap<Scene, DynamicTexture>();
+
+/** The bundled nebula art, mirrored left-to-right so it wraps a sky dome without a visible seam. */
+export function nebulaTexture(scene: Scene, url: string) {
+  let tex = nebulaCache.get(scene);
+  if (!tex) {
+    tex = new DynamicTexture("nebula-seamless", { width: 2048, height: 512 }, scene, true);
+    const image = new Image();
+    image.onload = () => {
+      try {
+        const ctx = tex!.getContext() as unknown as CanvasRenderingContext2D;
+        ctx.drawImage(image, 0, 0, 1024, 512);
+        ctx.save();
+        ctx.translate(2048, 0);
+        ctx.scale(-1, 1);
+        ctx.drawImage(image, 0, 0, 1024, 512);
+        ctx.restore();
+        tex!.update(true);
+      } catch {
+        // Scene was disposed before the art loaded.
+      }
+    };
+    image.src = url;
+    keepTexture(tex);
+    nebulaCache.set(scene, tex);
+  }
+  return tex;
+}
+
+/** Generated textures that must survive world rebuilds (materials are disposed with their textures). */
+export function keepTexture<T extends { dispose(): void }>(texture: T): T {
+  texture.dispose = () => undefined;
+  return texture;
+}
+
+/**
+ * Turns a greyscale height canvas (white = high) into a tangent-space normal map texture.
+ * Used for hull panel lines, tile grids and similar hand-painted relief.
+ */
+export function normalMapFromCanvas(scene: Scene, name: string, source: HTMLCanvasElement, strength = 2) {
+  const size = source.width;
+  const sizeY = source.height;
+  const ctx = source.getContext("2d", { willReadFrequently: true })!;
+  const src = ctx.getImageData(0, 0, size, sizeY).data;
+  const height = new Float32Array(size * sizeY);
+  for (let i = 0; i < size * sizeY; i += 1) height[i] = src[i * 4] / 255;
+  const at = (x: number, y: number) => height[((y + sizeY) % sizeY) * size + ((x + size) % size)];
+  const texture = new DynamicTexture(name, { width: size, height: sizeY }, scene, true);
+  const tctx = texture.getContext() as unknown as CanvasRenderingContext2D;
+  const out = tctx.createImageData(size, sizeY);
+  for (let y = 0; y < sizeY; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const dx = at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2 * at(x - 1, y) - at(x - 1, y + 1);
+      const dy = at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2 * at(x, y - 1) - at(x + 1, y - 1);
+      const nx = -dx * strength;
+      const ny = -dy * strength;
+      const len = Math.hypot(nx, ny, 1);
+      const o = (y * size + x) * 4;
+      out.data[o] = (nx / len * 0.5 + 0.5) * 255;
+      out.data[o + 1] = (ny / len * 0.5 + 0.5) * 255;
+      out.data[o + 2] = (1 / len * 0.5 + 0.5) * 255;
+      out.data[o + 3] = 255;
+    }
+  }
+  tctx.putImageData(out, 0, 0);
+  texture.update(false);
+  return texture;
+}
+
 /** Rough, bumpy natural surface (soil, rock, regolith) with derived normal map. */
 export function naturalSurface(scene: Scene, name: string, url: string, tint: Color3, repetitions: number, roughness = 0.92) {
   const mat = pbr(scene, name, tint, { roughness });
@@ -250,12 +323,19 @@ export function createTerrain(
   depth: number,
   subdivisions: number,
   heightAt: (x: number, z: number) => number,
+  colorAt?: (x: number, z: number, height: number) => Color3,
 ) {
   const ground = MeshBuilder.CreateGround(name, { width, height: depth, subdivisions, updatable: true }, scene);
   const positions = ground.getVerticesData(VertexBuffer.PositionKind)!;
+  const colors: number[] = [];
   for (let i = 0; i < positions.length; i += 3) {
     positions[i + 1] = heightAt(positions[i], positions[i + 2]);
+    if (colorAt) {
+      const c = colorAt(positions[i], positions[i + 2], positions[i + 1]);
+      colors.push(c.r, c.g, c.b, 1);
+    }
   }
+  if (colorAt) ground.setVerticesData(VertexBuffer.ColorKind, colors);
   ground.updateVerticesData(VertexBuffer.PositionKind, positions);
   const normals: number[] = [];
   VertexData.ComputeNormals(positions, ground.getIndices()!, normals);
@@ -290,26 +370,37 @@ export function createRock(scene: Scene, name: string, size: number, seed: numbe
   return rock;
 }
 
-/** Gradient sky dome with horizon haze (vertex coloured, unlit). */
+Effect.ShadersStore.skyDomeVertexShader = `
+precision highp float;
+attribute vec3 position;
+uniform mat4 worldViewProjection;
+varying vec3 vDir;
+void main() {
+  vDir = position;
+  gl_Position = worldViewProjection * vec4(position, 1.0);
+}`;
+Effect.ShadersStore.skyDomeFragmentShader = `
+precision highp float;
+varying vec3 vDir;
+uniform vec3 zenith;
+uniform vec3 horizon;
+uniform vec3 ground;
+void main() {
+  float h = normalize(vDir).y;
+  vec3 c = h >= 0.0 ? mix(horizon, zenith, pow(h, 0.45)) : mix(horizon, ground, min(1.0, -h * 6.0));
+  gl_FragColor = vec4(c, 1.0);
+}`;
+
+/** Gradient sky dome with horizon haze (custom shader: plain colours, unaffected by lights or fog). */
 export function createSkyDome(scene: Scene, name: string, zenith: Color3, horizon: Color3, ground: Color3, diameter = 400) {
   const sky = MeshBuilder.CreateSphere(name, { diameter, segments: 32, sideOrientation: 1 }, scene);
-  const positions = sky.getVerticesData(VertexBuffer.PositionKind)!;
-  const colors: number[] = [];
-  const radius = diameter / 2;
-  for (let i = 0; i < positions.length; i += 3) {
-    const h = positions[i + 1] / radius;
-    let c: Color3;
-    if (h >= 0) c = Color3.Lerp(horizon, zenith, Math.pow(h, 0.45));
-    else c = Color3.Lerp(horizon, ground, Math.min(1, -h * 6));
-    colors.push(c.r, c.g, c.b, 1);
-  }
-  sky.setVerticesData(VertexBuffer.ColorKind, colors);
-  const mat = new StandardMaterial(`${name}-mat`, scene);
-  mat.disableLighting = true;
-  mat.diffuseColor = Color3.White();
-  mat.specularColor = Color3.Black();
-  mat.emissiveColor = Color3.Black();
-  mat.fogEnabled = false;
+  const mat = new ShaderMaterial(`${name}-mat`, scene, { vertex: "skyDome", fragment: "skyDome" }, {
+    attributes: ["position"],
+    uniforms: ["worldViewProjection", "zenith", "horizon", "ground"],
+  });
+  mat.setColor3("zenith", zenith);
+  mat.setColor3("horizon", horizon);
+  mat.setColor3("ground", ground);
   mat.backFaceCulling = false;
   sky.material = mat;
   sky.infiniteDistance = true;

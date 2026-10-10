@@ -1,0 +1,749 @@
+// Surface environments for each world: terrain, sky, lighting, liquids, civilizations and ambient effects.
+import { PointLight } from "@babylonjs/core/Lights/pointLight";
+import { DynamicTexture } from "@babylonjs/core/Materials/Textures/dynamicTexture";
+import { Texture } from "@babylonjs/core/Materials/Textures/texture";
+import { Color3, Color4 } from "@babylonjs/core/Maths/math.color";
+import { Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { Mesh } from "@babylonjs/core/Meshes/mesh";
+import { MeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";
+import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
+import { Scene } from "@babylonjs/core/scene";
+import { assets } from "./assets";
+import { buildLumenCity, buildVorthakFortress, type LumenCity, type Obstacle, type VorthakFortress } from "./civ";
+import { createEmbers, createSmoke } from "./fx";
+import type { Destination } from "./gameData";
+import { planetMaps } from "./planets";
+import {
+  IS_MOBILE, createRock, createSkyDome, createTerrain, fbm, keepTexture, naturalSurface, nebulaTexture, noShadow, normalMapFromCanvas, pbr, ridged, smoothstep, unlit,
+  type RenderRig,
+} from "./realism";
+import { getRig, createShip } from "./ship";
+import { createLava, createOcean } from "./water";
+
+export type LightPreset = {
+  sun: number;
+  ambient: number;
+  ambientColor: string;
+  env: number;
+  sunColor?: string;
+  sunDirection?: Vector3;
+};
+
+export type WorldCtx = {
+  scene: Scene;
+  root: TransformNode;
+  rig: RenderRig;
+  setLighting(preset: LightPreset): void;
+};
+
+export type SurfaceWorld = {
+  padCenter: Vector3;
+  /** Heading of a landed ship (radians about Y). */
+  shipYaw: number;
+  spawn: Vector3;
+  /** Three places for the mission to put collectibles, braces or beacons. */
+  missionSpots: Vector3[];
+  obstacles: Obstacle[];
+  skyMeshes: Mesh[];
+  dustColor: Color3;
+  airless: boolean;
+  /** Colour of the flash that hides the cut from orbit to ground. */
+  flashColor: string;
+  sunDirection: Vector3;
+  /** Where the claim flag is planted. */
+  flagPoint: Vector3;
+  city?: LumenCity;
+  fortress?: VorthakFortress;
+  /** Gameplay camera tilt from vertical (higher = flatter, shows more skyline). */
+  cameraBeta: number;
+  /** Strobing lightning etc. */
+  update(dt: number, t: number, player: Vector3 | null): void;
+};
+
+const WHITE = new Color3(0.91, 0.96, 0.96);
+
+/** Gradient-free star sky built from the bundled nebula art. */
+function starSky(ctx: WorldCtx, brightness: number, tint = Color3.White()) {
+  const sky = MeshBuilder.CreateSphere("star-sky", { diameter: 520, segments: 32, sideOrientation: Mesh.BACKSIDE }, ctx.scene);
+  const mat = unlit(ctx.scene, "star-sky-mat", Color3.Black());
+  mat.emissiveTexture = nebulaTexture(ctx.scene, assets.nebula);
+  mat.emissiveTexture.level = brightness;
+  mat.emissiveColor = tint.scale(0.0);
+  sky.material = mat;
+  sky.infiniteDistance = true;
+  sky.parent = ctx.root;
+  noShadow(sky);
+  return sky;
+}
+
+const cloudTextureCache = new WeakMap<Scene, DynamicTexture>();
+function cloudTexture(scene: Scene) {
+  let tex = cloudTextureCache.get(scene);
+  if (!tex) {
+    tex = new DynamicTexture("cloud-sprite", 256, scene, true);
+    const ctx = tex.getContext();
+    for (let i = 0; i < 22; i += 1) {
+      const a = i * 2.7;
+      const cx = 128 + Math.cos(a) * (28 + (i % 5) * 9);
+      const cy = 128 + Math.sin(a * 1.3) * 22;
+      const r = 36 + (i % 4) * 8;
+      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+      g.addColorStop(0, "rgba(255,255,255,0.5)");
+      g.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 256, 256);
+    }
+    tex.hasAlpha = true;
+    tex.update(true);
+    keepTexture(tex);
+    cloudTextureCache.set(scene, tex);
+  }
+  return tex;
+}
+
+/** Flat cloud sprites hanging in the sky, tinted per world (unlit so the tint is the real colour). */
+function addClouds(ctx: WorldCtx, count: number, tint: Color3, altitude: number, spread: number) {
+  const mat = pbr(ctx.scene, "cloud-mat", tint, { roughness: 1 });
+  mat.unlit = true;
+  mat.albedoTexture = cloudTexture(ctx.scene);
+  mat.useAlphaFromAlbedoTexture = true;
+  mat.transparencyMode = 2;
+  mat.alpha = 0.75;
+  mat.backFaceCulling = false;
+  mat.fogEnabled = false;
+  for (let i = 0; i < count; i += 1) {
+    const a = i * 2.399 + 1;
+    const r = 60 + ((i * 37) % spread);
+    const plane = MeshBuilder.CreatePlane("cloud", { width: 60 + (i % 4) * 20, height: 26 + (i % 3) * 10 }, ctx.scene);
+    plane.parent = ctx.root;
+    plane.position.set(Math.cos(a) * r, altitude + (i % 5) * 6, Math.sin(a) * r + 20);
+    plane.rotation.x = Math.PI / 2 - 0.12;
+    plane.material = mat;
+    noShadow(plane);
+  }
+}
+
+function sunDisc(ctx: WorldCtx, direction: Vector3, color: Color3, radius: number) {
+  const disc = MeshBuilder.CreateDisc("sun-disc", { radius, tessellation: 32 }, ctx.scene);
+  disc.position = direction.normalizeToNew().scale(-200);
+  disc.billboardMode = Mesh.BILLBOARDMODE_ALL;
+  disc.infiniteDistance = true;
+  disc.material = unlit(ctx.scene, "sun-disc-mat", color);
+  disc.parent = ctx.root;
+  noShadow(disc);
+  return disc;
+}
+
+/** A neighbouring planet hanging in the sky of an airless moon. */
+function skyPlanet(ctx: WorldCtx, id: Destination["id"], direction: Vector3, diameter: number) {
+  const maps = planetMaps(ctx.scene, id, "low");
+  const planet = MeshBuilder.CreateSphere("sky-planet", { diameter, segments: 48 }, ctx.scene);
+  planet.parent = ctx.root;
+  planet.position = direction.normalizeToNew().scale(260);
+  planet.infiniteDistance = true;
+  const mat = pbr(ctx.scene, "sky-planet-mat", Color3.White(), { roughness: 0.85 });
+  mat.albedoTexture = maps.albedo;
+  if (maps.emissive) {
+    mat.emissiveTexture = maps.emissive;
+    mat.emissiveColor = new Color3(0.4, 0.4, 0.4);
+  }
+  planet.material = mat;
+  planet.rotation.y = 1.4;
+  noShadow(planet);
+  return planet;
+}
+
+function fog(ctx: WorldCtx, color: Color3, density: number) {
+  ctx.scene.fogMode = Scene.FOGMODE_EXP2;
+  ctx.scene.fogDensity = density;
+  ctx.scene.fogColor = color;
+  ctx.scene.clearColor = Color4.FromColor3(color, 1);
+}
+
+function craterField(seed: number, count: number, minR: number, maxR: number, minDist: number) {
+  let s = seed;
+  const rand = () => {
+    s = (s * 16807) % 2147483647;
+    return s / 2147483647;
+  };
+  const list: Array<[number, number, number]> = [];
+  for (let i = 0; i < count; i += 1) {
+    const a = rand() * Math.PI * 2;
+    const r = minDist + rand() * 52;
+    list.push([Math.cos(a) * r, Math.sin(a) * r, minR + rand() * rand() * (maxR - minR)]);
+  }
+  return (x: number, z: number) => {
+    let h = 0;
+    for (const [cx, cz, cr] of list) {
+      const d = Math.hypot(x - cx, z - cz) / cr;
+      if (d < 1.4) {
+        h -= (1 - Math.min(1, d * d)) * cr * 0.28 * (d < 1 ? 1 : 0);
+        h += Math.exp(-((d - 1) ** 2) / 0.018) * cr * 0.09;
+      }
+    }
+    return h;
+  };
+}
+
+function scatterRocks(ctx: WorldCtx, material: import("@babylonjs/core/Materials/material").Material, seed: number, count: number, minR: number, maxR: number, scale = 1, avoid?: (x: number, z: number) => boolean) {
+  for (let i = 0; i < count; i += 1) {
+    const angle = i * 2.39996;
+    const radius = minR + ((i * 7) % (maxR - minR));
+    const x = Math.cos(angle) * radius;
+    const z = Math.sin(angle) * radius;
+    if (avoid?.(x, z)) continue;
+    const size = (0.25 + (i % 6) * 0.2 + (i % 11 === 0 ? 0.9 : 0)) * scale;
+    const rock = createRock(ctx.scene, `rock-${i}`, size, i + seed);
+    rock.position.set(x, size * 0.18, z);
+    rock.rotation.set((i * 0.17) % 0.4, i * 0.31, (i * 0.12) % 0.3);
+    rock.parent = ctx.root;
+    rock.material = material;
+  }
+  for (let i = 0; i < 70; i += 1) {
+    const angle = i * 1.618 * Math.PI;
+    const radius = 2 + ((i * 13) % 24);
+    const x = Math.cos(angle) * radius;
+    const z = Math.sin(angle) * radius;
+    if (avoid?.(x, z)) continue;
+    const pebble = createRock(ctx.scene, `pebble-${i}`, (0.06 + (i % 4) * 0.03) * scale, i * 3 + seed);
+    pebble.position.set(x, 0.02, z);
+    pebble.parent = ctx.root;
+    pebble.material = material;
+    noShadow(pebble);
+  }
+}
+
+function crystals(ctx: WorldCtx, accent: Color3, count: number, avoid?: (x: number, z: number) => boolean) {
+  for (let i = 0; i < count; i += 1) {
+    const angle = i * 1.93;
+    const radius = 9 + (i % 6) * 2.2;
+    const x = Math.cos(angle) * radius;
+    const z = Math.sin(angle) * radius;
+    if (avoid?.(x, z)) continue;
+    const scale = 0.6 + (i % 3) * 0.28;
+    const crystal = MeshBuilder.CreateCylinder("crystal", { height: 2.3 * scale, diameterTop: 0.08, diameterBottom: 0.62 * scale, tessellation: 6 }, ctx.scene);
+    crystal.position.set(x, 1.1 * scale, z);
+    crystal.rotation.z = 0.16 * Math.sin(x);
+    crystal.parent = ctx.root;
+    crystal.material = pbr(ctx.scene, "crystal-mat", accent.scale(0.5), { emissive: accent.scale(0.55), alpha: 0.88, roughness: 0.08, clearCoat: 1 });
+  }
+}
+
+const grassCache = new WeakMap<Scene, { albedo: DynamicTexture; normal: DynamicTexture }>();
+
+/** Painted meadow grass with a blade-height normal map. */
+function grassMaterial(scene: Scene, repetitions: number) {
+  let maps = grassCache.get(scene);
+  if (!maps) {
+    const size = IS_MOBILE ? 512 : 1024;
+    const color = document.createElement("canvas");
+    color.width = size;
+    color.height = size;
+    const height = document.createElement("canvas");
+    height.width = size;
+    height.height = size;
+    const c = color.getContext("2d")!;
+    const h = height.getContext("2d")!;
+    c.fillStyle = "#5a8c3c";
+    c.fillRect(0, 0, size, size);
+    h.fillStyle = "#707070";
+    h.fillRect(0, 0, size, size);
+    let seed = 7;
+    const rand = () => {
+      seed = (seed * 16807) % 2147483647;
+      return seed / 2147483647;
+    };
+    for (let i = 0; i < 70; i += 1) {
+      const x = rand() * size;
+      const y = rand() * size;
+      const r = (30 + rand() * 120) * (size / 1024);
+      const g = c.createRadialGradient(x, y, 0, x, y, r);
+      const dark = rand() > 0.5;
+      g.addColorStop(0, dark ? "rgba(40,78,36,0.4)" : "rgba(150,185,80,0.32)");
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      c.fillStyle = g;
+      c.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+    for (let i = 0; i < 26000 * (size / 1024) ** 2; i += 1) {
+      const x = rand() * size;
+      const y = rand() * size;
+      const len = (5 + rand() * 11) * (size / 1024);
+      const a = -Math.PI / 2 + (rand() - 0.5) * 1.4;
+      const l = 35 + rand() * 40;
+      c.strokeStyle = `hsla(${88 + rand() * 30}, ${40 + rand() * 25}%, ${l}%, 0.6)`;
+      c.lineWidth = 1.1 * (size / 1024);
+      c.beginPath();
+      c.moveTo(x, y);
+      c.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len);
+      c.stroke();
+      h.strokeStyle = `rgba(${150 + rand() * 90},${150 + rand() * 90},${150 + rand() * 90},0.5)`;
+      h.lineWidth = 1.4 * (size / 1024);
+      h.beginPath();
+      h.moveTo(x, y);
+      h.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len);
+      h.stroke();
+    }
+    const albedo = new DynamicTexture("grass-albedo", { width: size, height: size }, scene, true);
+    (albedo.getContext() as unknown as CanvasRenderingContext2D).drawImage(color, 0, 0);
+    albedo.update(true);
+    albedo.anisotropicFilteringLevel = 8;
+    maps = { albedo: keepTexture(albedo), normal: keepTexture(normalMapFromCanvas(scene, "grass-normal", height, 1.6)) };
+    grassCache.set(scene, maps);
+  }
+  const mat = pbr(scene, "grass", Color3.White(), { roughness: 0.92 });
+  maps.albedo.wrapU = Texture.WRAP_ADDRESSMODE;
+  maps.albedo.wrapV = Texture.WRAP_ADDRESSMODE;
+  (maps.albedo as DynamicTexture).uScale = repetitions;
+  (maps.albedo as DynamicTexture).vScale = repetitions;
+  (maps.normal as DynamicTexture).uScale = repetitions;
+  (maps.normal as DynamicTexture).vScale = repetitions;
+  maps.normal.wrapU = Texture.WRAP_ADDRESSMODE;
+  maps.normal.wrapV = Texture.WRAP_ADDRESSMODE;
+  mat.albedoTexture = maps.albedo;
+  mat.bumpTexture = maps.normal;
+  mat.invertNormalMapY = true;
+  mat.specularIntensity = 0.3;
+  return mat;
+}
+
+type Builder = (ctx: WorldCtx, dest: Destination) => SurfaceWorld;
+
+// ---------------------------------------------------------------------------
+// Aurelia: airless moon with a derelict wreck and a big blue neighbour in the sky
+// ---------------------------------------------------------------------------
+
+const aurelia: Builder = (ctx, dest) => {
+  const sunDirection = new Vector3(-0.72, -0.34, 0.55).normalize();
+  fog(ctx, Color3.Black(), 0);
+  ctx.scene.fogMode = Scene.FOGMODE_NONE;
+  ctx.setLighting({ sun: 5, ambient: 0.07, ambientColor: "#9db8e0", env: 0.12, sunColor: "#fff3e0", sunDirection });
+  const skyMeshes = [starSky(ctx, 0.5)];
+  skyMeshes.push(skyPlanet(ctx, "thalassa", new Vector3(0.35, 0.34, 0.87), 62));
+  sunDisc(ctx, sunDirection, new Color3(10, 9, 7.5), 5);
+
+  const craters = craterField(31, 16, 5, 16, 36);
+  const ground = createTerrain(ctx.scene, "textured-surface", 170, 170, 190, (x, z) => {
+    const r = Math.hypot(x, z);
+    const rim = smoothstep(26, 62, r);
+    return rim * (ridged(x * 0.026, z * 0.026, 5, 41) * 20 + fbm(x * 0.05, z * 0.05, 4, 7) * 4) + craters(x, z) * smoothstep(28, 40, r);
+  });
+  ground.parent = ctx.root;
+  ground.material = naturalSurface(ctx.scene, "ground", assets.terrain.regolith, new Color3(0.82, 0.82, 0.84), 14);
+  noShadow(ground);
+  const rubble = naturalSurface(ctx.scene, "rubble", assets.terrain.regolith, new Color3(0.64, 0.64, 0.66), 1);
+  scatterRocks(ctx, rubble, 3, 46, 7, 30, 1.1, (x, z) => Math.hypot(x - 0, z - 9) < 7 || Math.hypot(x + 14, z - 12) < 6);
+
+  // The wreck of an earlier expedition ship, half buried and scorched.
+  const wreck = createShip(ctx.scene, ctx.root, { style: "kestrel", damaged: true });
+  wreck.position.set(-14, 0.5, 12);
+  wreck.rotation.set(-0.05, 0.9, 0.14);
+  getRig(wreck)?.setGear(1);
+  const scar = MeshBuilder.CreateGround("crash-scar", { width: 6, height: 26 }, ctx.scene);
+  scar.parent = ctx.root;
+  scar.position.set(-8, 0.03, 5);
+  scar.rotation.y = -0.55;
+  const scarTex = new DynamicTexture("scar", { width: 64, height: 256 }, ctx.scene, true);
+  const sctx = scarTex.getContext();
+  const g = sctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0, "rgba(10,8,8,0)");
+  g.addColorStop(0.5, "rgba(10,8,8,0.7)");
+  g.addColorStop(1, "rgba(10,8,8,0.85)");
+  sctx.fillStyle = g;
+  sctx.fillRect(0, 0, 64, 256);
+  scarTex.hasAlpha = true;
+  scarTex.update(false);
+  const scarMat = unlit(ctx.scene, "scar-mat", Color3.Black());
+  scarMat.opacityTexture = scarTex;
+  scarMat.alpha = 0.9;
+  scar.material = scarMat;
+  noShadow(scar);
+  for (let i = 0; i < 9; i += 1) {
+    const panel = MeshBuilder.CreateBox("debris", { width: 0.8 + (i % 3) * 0.5, height: 0.06, depth: 0.5 + (i % 2) * 0.6 }, ctx.scene);
+    panel.parent = ctx.root;
+    panel.position.set(-9 + i * 0.8, 0.1 + (i % 3) * 0.04, 6 + ((i * 7) % 9) * 0.5);
+    panel.rotation.set(0.2 * i, i, 0.1 * i);
+    panel.material = pbr(ctx.scene, "debris-mat", new Color3(0.55, 0.52, 0.5), { metallic: 0.4, roughness: 0.6 });
+  }
+
+  const pad = new Vector3(5, 0, 6);
+  return {
+    padCenter: pad,
+    shipYaw: 0.4,
+    spawn: new Vector3(pad.x - 3.4, 0, pad.z - 5.6),
+    missionSpots: [new Vector3(-8, 0, -3), new Vector3(9, 0, -7), new Vector3(15, 0, 8)],
+    obstacles: [{ x: -14, z: 12, r: 3.2 }],
+    skyMeshes,
+    dustColor: new Color3(0.55, 0.54, 0.52),
+    airless: true,
+    flashColor: "#000",
+    sunDirection,
+    flagPoint: new Vector3(pad.x + 6, 0, pad.z - 5),
+    cameraBeta: 1.1,
+    update() {},
+  };
+};
+
+// ---------------------------------------------------------------------------
+// 55AX44-B: storm planet, crystal canyon
+// ---------------------------------------------------------------------------
+
+const ax44: Builder = (ctx, dest) => {
+  const haze = new Color3(0.03, 0.09, 0.1);
+  fog(ctx, haze, 0.021);
+  const sunDirection = new Vector3(0.1, -1, 0.25).normalize();
+  ctx.setLighting({ sun: 2.4, ambient: 1.25, ambientColor: "#7fc3c4", env: 0.4, sunColor: "#9fd8d8", sunDirection });
+  const sky = createSkyDome(ctx.scene, "storm-sky", new Color3(0.02, 0.09, 0.11), new Color3(0.07, 0.22, 0.24), Color3.Black());
+  sky.parent = ctx.root;
+  noShadow(sky);
+  addClouds(ctx, 16, new Color3(0.12, 0.3, 0.32), 55, 90);
+  const ground = createTerrain(ctx.scene, "textured-surface", 170, 170, 190, (x, z) => {
+    const r = Math.hypot(x, z);
+    const wall = smoothstep(25, 37, r);
+    return wall * (26 + ridged(x * 0.045, z * 0.045, 5, 51) * 24) + fbm(x * 0.2, z * 0.2, 3, 9) * 0.1 * smoothstep(10, 24, r);
+  });
+  ground.parent = ctx.root;
+  ground.material = naturalSurface(ctx.scene, "ground", assets.terrain.cave, new Color3(1.3, 1.45, 1.5), 14);
+  noShadow(ground);
+  const rubble = naturalSurface(ctx.scene, "rubble", assets.terrain.cave, new Color3(0.6, 0.68, 0.7), 1);
+  scatterRocks(ctx, rubble, 5, 40, 6, 24, 1, (x, z) => Math.hypot(x, z - 10) < 6.5);
+  crystals(ctx, dest.accent, 16, (x, z) => Math.hypot(x, z - 10) < 6);
+  const glow = new PointLight("crystal-glow", new Vector3(0, 4, 2), ctx.scene);
+  glow.diffuse = dest.accent;
+  glow.intensity = 260;
+  glow.parent = ctx.root;
+  // Lightning in the storm overhead.
+  let flashCooldown = 3;
+  let flash = 0;
+  const bolt = new PointLight("lightning", new Vector3(5, 38, 10), ctx.scene);
+  bolt.diffuse = new Color3(0.7, 0.95, 1);
+  bolt.intensity = 0;
+  bolt.range = 160;
+  bolt.parent = ctx.root;
+  const pad = new Vector3(0, 0, 10);
+  return {
+    padCenter: pad,
+    shipYaw: 0,
+    spawn: new Vector3(pad.x - 3.4, 0, pad.z - 5.6),
+    missionSpots: [new Vector3(-7, 0, 2), new Vector3(0, 0, 5), new Vector3(7, 0, 2)],
+    obstacles: [],
+    skyMeshes: [sky],
+    dustColor: new Color3(0.28, 0.4, 0.42),
+    airless: false,
+    flashColor: "#bfeeee",
+    sunDirection,
+    flagPoint: new Vector3(8, 0, -2),
+    cameraBeta: 1.12,
+    update(dt) {
+      flashCooldown -= dt;
+      if (flashCooldown <= 0) {
+        flash = 0.5;
+        flashCooldown = 5 + Math.random() * 9;
+      }
+      flash = Math.max(0, flash - dt);
+      bolt.intensity = flash > 0 ? 9000 * (Math.sin(flash * 40) > -0.3 ? flash : 0) : 0;
+    },
+  };
+};
+
+// ---------------------------------------------------------------------------
+// 55TGHT5-B: dusky purple basin
+// ---------------------------------------------------------------------------
+
+const tght5: Builder = (ctx, dest) => {
+  const haze = new Color3(0.2, 0.14, 0.27);
+  fog(ctx, haze, 0.011);
+  const sunDirection = new Vector3(-0.55, -0.32, 0.6).normalize();
+  ctx.setLighting({ sun: 4.0, ambient: 1.3, ambientColor: "#9a82c8", env: 0.7, sunColor: "#ffbc90", sunDirection });
+  const sky = createSkyDome(ctx.scene, "dusk-sky", new Color3(0.06, 0.04, 0.16), new Color3(0.6, 0.34, 0.45), new Color3(0.2, 0.14, 0.27));
+  sky.parent = ctx.root;
+  noShadow(sky);
+  addClouds(ctx, 18, new Color3(0.7, 0.45, 0.6), 48, 100);
+  sunDisc(ctx, sunDirection, new Color3(7, 3.4, 2), 8);
+  const ground = createTerrain(ctx.scene, "textured-surface", 170, 170, 190, (x, z) => {
+    const r = Math.hypot(x, z);
+    return smoothstep(27, 70, r) * (ridged(x * 0.03, z * 0.03, 5, 61) * 18 + fbm(x * 0.05, z * 0.05, 4, 3) * 5);
+  });
+  ground.parent = ctx.root;
+  ground.material = naturalSurface(ctx.scene, "ground", assets.terrain.basalt, new Color3(1.5, 1.38, 1.7), 14);
+  noShadow(ground);
+  const rubble = naturalSurface(ctx.scene, "rubble", assets.terrain.basalt, new Color3(0.62, 0.58, 0.72), 1);
+  scatterRocks(ctx, rubble, 7, 50, 8, 30, 1.2, (x, z) => Math.hypot(x, z - 9) < 7);
+  crystals(ctx, dest.accent, 12, (x, z) => Math.hypot(x, z - 9) < 6);
+  const pad = new Vector3(0, 0, 9);
+  return {
+    padCenter: pad,
+    shipYaw: 0,
+    spawn: new Vector3(pad.x - 3.4, 0, pad.z - 5.6),
+    missionSpots: [new Vector3(-8, 0, -2), new Vector3(8, 0, -3), new Vector3(0, 0, -9)],
+    obstacles: [],
+    skyMeshes: [sky],
+    dustColor: new Color3(0.42, 0.34, 0.5),
+    airless: false,
+    flashColor: "#e6d4f2",
+    sunDirection,
+    flagPoint: new Vector3(-9, 0, 6),
+    cameraBeta: 1.12,
+    update() {},
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Thalassa: ocean world, Lumen city on a long island
+// ---------------------------------------------------------------------------
+
+const thalassa: Builder = (ctx, dest) => {
+  const horizon = new Color3(0.68, 0.8, 0.88);
+  const zenith = new Color3(0.14, 0.34, 0.66);
+  fog(ctx, horizon, 0.0068);
+  const sunDirection = new Vector3(-0.6, -0.42, 0.62).normalize();
+  const sunColor = new Color3(1, 0.92, 0.8);
+  ctx.setLighting({ sun: 3.6, ambient: 0.5, ambientColor: "#a9c6e8", env: 0.85, sunColor: "#fff1dc", sunDirection });
+  const sky = createSkyDome(ctx.scene, "thalassa-sky", zenith, horizon, new Color3(0.4, 0.55, 0.62));
+  sky.parent = ctx.root;
+  noShadow(sky);
+  addClouds(ctx, 22, new Color3(1, 1, 1), 60, 110);
+  sunDisc(ctx, sunDirection, new Color3(9, 8, 6), 7);
+
+  const waterLevel = -1.1;
+  const island = (x: number, z: number) => Math.hypot(x / 44, (z - 14) / 50);
+  const sand = new Color3(0.9, 0.84, 0.66);
+  const seabed = new Color3(0.42, 0.72, 0.78);
+  const ground = createTerrain(
+    ctx.scene,
+    "textured-surface",
+    420,
+    420,
+    240,
+    (x, z) => {
+      const d = island(x, z);
+      const shore = smoothstep(0.78, 1.02, d);
+      let h = -4.2 * shore + (fbm(x * 0.18, z * 0.18, 3, 5) - 0.5) * 0.18 * smoothstep(16, 28, Math.hypot(x, z)) * (1 - shore);
+      // Distant islets
+      const far = fbm(x * 0.012 + 9, z * 0.012 + 4, 4, 17);
+      if (d > 1.5 && far > 0.6) h = Math.max(h, (far - 0.6) * 90 - 3.2);
+      return h;
+    },
+    (_x, _z, h) => {
+      if (h > 0.05) return Color3.White();
+      if (h > -0.6) return Color3.Lerp(sand, Color3.White(), smoothstep(-0.2, 0.15, h));
+      return Color3.Lerp(seabed, sand, smoothstep(-2.8, -0.6, h));
+    },
+  );
+  ground.parent = ctx.root;
+  ground.material = grassMaterial(ctx.scene, 60);
+  noShadow(ground);
+  const ocean = createOcean(ctx.scene, {
+    size: 1800,
+    level: waterLevel,
+    deep: new Color3(0.01, 0.1, 0.22),
+    shallow: new Color3(0.06, 0.4, 0.5),
+    skyHorizon: horizon,
+    skyZenith: zenith,
+    sunDirection: sunDirection.scale(-1),
+    sunColor,
+    fogColor: horizon,
+    fogDensity: 0.0068,
+    opacity: 0.86,
+    choppy: 1,
+  });
+  ocean.parent = ctx.root;
+
+  const city = buildLumenCity(ctx.scene, ctx.root);
+  const pad = city.padCenter.clone();
+  return {
+    padCenter: pad,
+    shipYaw: -0.5,
+    spawn: new Vector3(pad.x - 3.4, 0, pad.z - 5.6),
+    missionSpots: [new Vector3(-19, 0, 3), new Vector3(4, 0, -15), new Vector3(18, 0, -2)],
+    obstacles: city.obstacles,
+    skyMeshes: [sky],
+    dustColor: new Color3(0.78, 0.74, 0.62),
+    airless: false,
+    flashColor: "#f4fbff",
+    sunDirection,
+    flagPoint: new Vector3(city.plaza.x - 4.5, 0, city.plaza.z - 4.5),
+    city,
+    cameraBeta: 1.24,
+    update(dt, t) {
+      city.update(dt, t);
+    },
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Nereid: ice moon, frozen sea with open leads
+// ---------------------------------------------------------------------------
+
+const nereid: Builder = (ctx, dest) => {
+  const horizon = new Color3(0.86, 0.91, 0.95);
+  const zenith = new Color3(0.36, 0.52, 0.72);
+  fog(ctx, horizon, 0.0085);
+  const sunDirection = new Vector3(-0.5, -0.28, 0.65).normalize();
+  const sunColor = new Color3(1, 0.95, 0.88);
+  ctx.setLighting({ sun: 3.1, ambient: 0.7, ambientColor: "#c3d8f0", env: 0.9, sunColor: "#fff4e8", sunDirection });
+  const sky = createSkyDome(ctx.scene, "ice-sky", zenith, horizon, new Color3(0.7, 0.78, 0.85));
+  sky.parent = ctx.root;
+  noShadow(sky);
+  addClouds(ctx, 14, new Color3(0.95, 0.97, 1), 70, 100);
+  sunDisc(ctx, sunDirection, new Color3(6, 5.6, 5), 6);
+  const waterLevel = -1.3;
+  const ground = createTerrain(
+    ctx.scene,
+    "textured-surface",
+    420,
+    420,
+    240,
+    (x, z) => {
+      const r = Math.hypot(x, z);
+      // Open leads: where the ridged noise peaks, the ice cracks and drops to the sea.
+      const lead = ridged(x * 0.022 + 3, z * 0.022 - 5, 4, 29);
+      const crack = smoothstep(0.82, 0.9, lead) * smoothstep(23, 34, r);
+      const hills = smoothstep(40, 130, r) * (ridged(x * 0.012, z * 0.012, 4, 13) * 24);
+      return hills - crack * 4 + (fbm(x * 0.2, z * 0.2, 3, 5) - 0.5) * 0.1 * smoothstep(12, 26, r);
+    },
+    (_x, _z, h) => (h < -0.6 ? new Color3(0.55, 0.78, 0.9) : new Color3(0.97, 0.99, 1)),
+  );
+  ground.parent = ctx.root;
+  const iceMat = naturalSurface(ctx.scene, "ice", assets.terrain.regolith, new Color3(2.05, 2.2, 2.35), 22, 0.5);
+  iceMat.clearCoat.isEnabled = true;
+  iceMat.clearCoat.intensity = 0.5;
+  iceMat.clearCoat.roughness = 0.15;
+  ground.material = iceMat;
+  noShadow(ground);
+  const ocean = createOcean(ctx.scene, {
+    size: 1800,
+    level: waterLevel,
+    deep: new Color3(0.0, 0.03, 0.09),
+    shallow: new Color3(0.03, 0.2, 0.3),
+    skyHorizon: horizon,
+    skyZenith: zenith,
+    sunDirection: sunDirection.scale(-1),
+    sunColor,
+    fogColor: horizon,
+    fogDensity: 0.0085,
+    opacity: 0.95,
+    choppy: 0.35,
+  });
+  ocean.parent = ctx.root;
+  // Ice spires
+  const spire = pbr(ctx.scene, "ice-spire", new Color3(0.8, 0.92, 1), { roughness: 0.1, clearCoat: 1, alpha: 0.82, emissive: new Color3(0.05, 0.12, 0.18) });
+  for (let i = 0; i < 22; i += 1) {
+    const a = i * 2.17;
+    const r = 25 + ((i * 11) % 40);
+    const h = 4 + (i % 5) * 2.6;
+    const s = MeshBuilder.CreateCylinder("ice-spire", { height: h, diameterTop: 0.05, diameterBottom: 1.4 + (i % 3) * 0.6, tessellation: 6 }, ctx.scene);
+    s.parent = ctx.root;
+    s.position.set(Math.cos(a) * r, h / 2 - 0.4, Math.sin(a) * r);
+    s.rotation.z = Math.sin(i) * 0.12;
+    s.material = spire;
+  }
+  const rubble = naturalSurface(ctx.scene, "snow-rock", assets.terrain.regolith, new Color3(1.1, 1.2, 1.3), 1, 0.7);
+  scatterRocks(ctx, rubble, 11, 36, 7, 27, 1.1, (x, z) => Math.hypot(x, z - 9) < 7);
+  const pad = new Vector3(0, 0, 9);
+  return {
+    padCenter: pad,
+    shipYaw: 0.2,
+    spawn: new Vector3(pad.x - 3.4, 0, pad.z - 5.6),
+    missionSpots: [new Vector3(-12, 0, -4), new Vector3(11, 0, -7), new Vector3(3, 0, 15)],
+    obstacles: [],
+    skyMeshes: [sky],
+    dustColor: new Color3(0.9, 0.95, 1),
+    airless: false,
+    flashColor: "#f4fbff",
+    sunDirection,
+    flagPoint: new Vector3(8, 0, 4),
+    cameraBeta: 1.18,
+    update() {},
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Kyros: volcanic homeworld of the Vorthak
+// ---------------------------------------------------------------------------
+
+const kyros: Builder = (ctx, dest) => {
+  const haze = new Color3(0.2, 0.07, 0.04);
+  fog(ctx, haze, 0.0085);
+  const sunDirection = new Vector3(-0.25, -0.75, 0.6).normalize();
+  ctx.setLighting({ sun: 4.6, ambient: 1.6, ambientColor: "#d8805a", env: 0.7, sunColor: "#ffb080", sunDirection });
+  const sky = createSkyDome(ctx.scene, "ash-sky", new Color3(0.05, 0.015, 0.012), new Color3(0.62, 0.2, 0.08), new Color3(0.2, 0.07, 0.04));
+  sky.parent = ctx.root;
+  noShadow(sky);
+  addClouds(ctx, 20, new Color3(0.28, 0.1, 0.07), 42, 100);
+  const lavaLevel = -2.4;
+  const ground = createTerrain(
+    ctx.scene,
+    "textured-surface",
+    420,
+    420,
+    240,
+    (x, z) => {
+      const r = Math.hypot(x, z - 8);
+      // Island platform (it must cover the whole walkable disc), lava moat, then volcanic highlands.
+      const moat = smoothstep(34, 38, r) * (1 - smoothstep(52, 60, r));
+      const high = smoothstep(58, 125, r) * (ridged(x * 0.02, z * 0.02, 5, 71) * 40 + 8);
+      return -moat * 5.5 + high + (fbm(x * 0.25, z * 0.25, 3, 5) - 0.5) * 0.12 * smoothstep(14, 26, r);
+    },
+    (_x, _z, h) => (h < -1 ? new Color3(0.6, 0.28, 0.12) : Color3.White()),
+  );
+  ground.parent = ctx.root;
+  ground.material = naturalSurface(ctx.scene, "ground", assets.terrain.basalt, new Color3(1.15, 0.95, 0.88), 22);
+  noShadow(ground);
+  const lava = createLava(ctx.scene, 1800, lavaLevel, haze, 0.0085);
+  lava.parent = ctx.root;
+  const lavaLight = new PointLight("lava-glow", new Vector3(0, -1, 8), ctx.scene);
+  lavaLight.diffuse = new Color3(1, 0.4, 0.12);
+  lavaLight.intensity = 2200;
+  lavaLight.range = 120;
+  lavaLight.parent = ctx.root;
+  const rubble = naturalSurface(ctx.scene, "volcanic-rock", assets.terrain.basalt, new Color3(0.28, 0.24, 0.23), 1);
+  scatterRocks(ctx, rubble, 13, 34, 6, 25, 1, (x, z) => Math.hypot(x, z + 9) < 7 || z > 12);
+  // A distant volcano with a glowing crater.
+  const cone = MeshBuilder.CreateCylinder("volcano", { height: 70, diameterTop: 16, diameterBottom: 150, tessellation: 28 }, ctx.scene);
+  cone.parent = ctx.root;
+  cone.position.set(-95, 30, 95);
+  cone.material = naturalSurface(ctx.scene, "volcano", assets.terrain.basalt, new Color3(0.2, 0.17, 0.17), 4);
+  noShadow(cone);
+  const crater = MeshBuilder.CreateDisc("crater-glow", { radius: 7.2, tessellation: 24 }, ctx.scene);
+  crater.parent = ctx.root;
+  crater.rotation.x = Math.PI / 2;
+  crater.position.set(-95, 65.2, 95);
+  crater.material = unlit(ctx.scene, "crater-mat", new Color3(3.2, 1.2, 0.3));
+  noShadow(crater);
+  const plume = new TransformNode("volcano-plume", ctx.scene);
+  plume.parent = ctx.root;
+  plume.position.set(-95, 66, 95);
+  createSmoke(ctx.scene, plume, new Color3(0.2, 0.1, 0.08), IS_MOBILE ? 8 : 18);
+  const embers = new TransformNode("embers", ctx.scene);
+  embers.parent = ctx.root;
+  embers.position.set(0, 0, 10);
+  createEmbers(ctx.scene, embers);
+
+  const fortress = buildVorthakFortress(ctx.scene, ctx.root);
+  const pad = fortress.padCenter.clone();
+  return {
+    padCenter: pad,
+    shipYaw: 0,
+    spawn: new Vector3(pad.x - 3.4, 0, pad.z - 5.6),
+    missionSpots: fortress.reactors.map((r) => r.position.clone()),
+    obstacles: fortress.obstacles,
+    skyMeshes: [sky],
+    dustColor: new Color3(0.28, 0.2, 0.18),
+    airless: false,
+    flashColor: "#ffb48a",
+    sunDirection,
+    flagPoint: new Vector3(0, 0, 3),
+    fortress,
+    cameraBeta: 1.3,
+    update(dt, t, player) {
+      fortress.update(dt, t, player);
+    },
+  };
+};
+
+const BUILDERS: Record<Destination["id"], Builder> = { aurelia, ax44, tght5, thalassa, nereid, kyros };
+
+export function buildSurfaceWorld(ctx: WorldCtx, dest: Destination): SurfaceWorld {
+  void WHITE;
+  return BUILDERS[dest.id](ctx, dest);
+}

@@ -125,7 +125,31 @@ save/resume would strengthen it further. Use only your own branding and assets.
 
 ---
 
-## 4. Updating the game later
+## 4. Store listing text (copy, then adjust)
+
+**Name:** Open Skies
+
+**Short description (Google Play, 80 characters):** Conquer a star system. Land on worlds. Beat a rival fleet.
+
+**Subtitle (App Store, 30 characters):** Conquer the Wanderlight system
+
+**Description:**
+Claim the Wanderlight system one world at a time. Fly your Kestrel between six very different planets and watch
+every landing play out: the deorbit burn, the fire of atmospheric entry, the glide through the clouds and the dusty
+touchdown. Befriend the Lumen, a peaceful civilization of glowing towers on an ocean world. Break the forge of the
+hostile Vorthak, who are building warships to race you for the stars. Hold orbit to block their claims, shoot down
+their raiders, and take four worlds before they do.
+
+- Six worlds: an airless moon, a storm canyon, an ocean planet, an ice moon, a swarm basin and a volcano fortress
+- Two civilizations, one friendly and one hostile
+- A rival fleet that keeps playing while you are on the ground
+- Cinematic landings and takeoffs, realistic spacecraft, no internet needed
+
+**Keywords (App Store):** space,conquest,strategy,adventure,planets,spaceship,sci-fi,landing,offline
+
+**Age rating:** sci-fi violence against creatures and robots, no blood, no online features.
+
+## 5. Updating the game later
 
 1. Change the code, then run `npm run sync`.
 2. Android: CI bumps `versionCode` automatically using the run number. Upload the new `.aab`.

@@ -1,46 +1,39 @@
 import type { Engine } from "@babylonjs/core/Engines/engine";
 import { ArcRotateCamera } from "@babylonjs/core/Cameras/arcRotateCamera";
 import { GlowLayer } from "@babylonjs/core/Layers/glowLayer";
-import { Light } from "@babylonjs/core/Lights/light";
 import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
+import { Light } from "@babylonjs/core/Lights/light";
 import { PointLight } from "@babylonjs/core/Lights/pointLight";
-import { SpotLight } from "@babylonjs/core/Lights/spotLight";
-import type { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
 import { Texture } from "@babylonjs/core/Materials/Textures/texture";
 import { Color3, Color4 } from "@babylonjs/core/Maths/math.color";
-import { Vector3 } from "@babylonjs/core/Maths/math.vector";
+import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { MeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { Scene } from "@babylonjs/core/scene";
-import { assets } from "./assets";
-import { AudioManager } from "./AudioManager";
-import { DESTINATIONS, MISSION_COPY, MISSION_TARGETS, type Destination, type DestinationId } from "./gameData";
-import { InputManager } from "./InputManager";
 import {
-  atmosphereMaterial,
-  createRenderRig,
-  createRock,
-  createSkyDome,
-  createTerrain,
-  earthTextures,
-  fbm,
-  naturalSurface,
-  noShadow,
-  pbr,
-  ridged,
-  smoothstep,
-  unlit,
-  type RenderRig,
-  type SurfaceOptions,
-} from "./realism";
+  AMBER, CORAL, CYAN, createAlien, createBeaconGhost, createBraceGhost, createBuiltBeacon, createBuiltBrace, createDriveCell, createExplorer,
+  createResonanceCore, material,
+} from "./actors";
+import { AudioManager } from "./AudioManager";
+import { createFlag, createTrooper, type Flag, type Obstacle, type Person } from "./civ";
+import { Conquest, TUNING, type SimEvent, type SimShip } from "./conquest";
+import { createDust, disposeAllSystems, explode, createSparks, type Dust } from "./fx";
+import { assets } from "./assets";
+import { DESTINATIONS, DESTINATION_BY_ID, FACTIONS, WIN_WORLDS, type Destination, type DestinationId } from "./gameData";
+import { InputManager } from "./InputManager";
+import { planetMaps } from "./planets";
+import { atmosphereMaterial, createRenderRig, nebulaTexture, noShadow, pbr, unlit, type RenderRig } from "./realism";
+import { createShip, getRig, type ShipRig } from "./ship";
+import { buildSurfaceWorld, type LightPreset, type SurfaceWorld } from "./worlds";
 
 export type GameHandle = {
   scene: Scene;
   dispose(): void;
 };
 
-type GameMode = "menu" | "space" | "repair" | "explore" | "cave" | "battle" | "earth" | "complete";
+type GameMode = "menu" | "space" | "descent" | "surface" | "takeoff" | "ended";
+
 type UiRefs = {
   root: HTMLDivElement;
   menu: HTMLElement;
@@ -50,6 +43,7 @@ type UiRefs = {
   objective: HTMLElement;
   location: HTMLElement;
   status: HTMLElement;
+  hullLabel: HTMLElement;
   hullFill: HTMLElement;
   hullValue: HTMLElement;
   prompt: HTMLElement;
@@ -57,21 +51,49 @@ type UiRefs = {
   actionPrimary: HTMLElement;
   actionSecondary: HTMLElement;
   compass: HTMLElement;
+  scoreYou: HTMLElement;
+  scoreRival: HTMLElement;
+  pips: HTMLElement;
+  alert: HTMLElement;
+  dialogue: HTMLElement;
+  dialogueName: HTMLElement;
+  dialogueText: HTMLElement;
+  hurt: HTMLElement;
+  cineCaption: HTMLElement;
+  cineTelemetry: HTMLElement;
+  fade: HTMLElement;
+  heat: HTMLElement;
   completion: HTMLElement;
+  endKicker: HTMLElement;
+  endTitle: HTMLElement;
+  endStamp: HTMLElement;
+  endCopy: HTMLElement;
   sound: HTMLButtonElement;
 };
 
-type Enemy = {
+type Hostile = {
+  id: number;
+  kind: "creature" | "trooper" | "turret" | "reactor";
   root: TransformNode;
-  body: Mesh;
   health: number;
+  maxHealth: number;
+  /** Hit-test sphere. */
+  radius: number;
+  centerY: number;
   phase: number;
+  fireCooldown: number;
+  speed: number;
+  person?: Person;
+  reactorIndex?: number;
+  turretIndex?: number;
 };
 
 type Projectile = {
   mesh: Mesh;
   velocity: Vector3;
   life: number;
+  friendly: boolean;
+  damage: number;
 };
 
 type BuildSite = {
@@ -80,274 +102,87 @@ type BuildSite = {
   built: boolean;
 };
 
-const CYAN = Color3.FromHexString("#31dce8");
-const TEAL = Color3.FromHexString("#12bfc4");
-const AMBER = Color3.FromHexString("#ff9b4a");
-const CORAL = Color3.FromHexString("#ff655d");
-const NAVY = Color3.FromHexString("#07111d");
-const WHITE = Color3.FromHexString("#e9f4f4");
-const DARK = Color3.FromHexString("#111a24");
+type Sequence = {
+  kind: "descent" | "takeoff";
+  t: number;
+  dest: Destination;
+  stage: "orbit" | "ground";
+  captionIndex: number;
+};
 
-function clamp(value: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, value));
+type SurfaceState = {
+  dest: Destination;
+  world: SurfaceWorld;
+  ship: TransformNode;
+  rig: ShipRig;
+  dust: Dust;
+  explorer: TransformNode;
+  done: boolean;
+  flag: Flag | null;
+  /** Reinforcement timer for the Kyros assault. */
+  reinforce: number;
+  dialogueTimer: number;
+};
+
+type PlanetView = {
+  body: Mesh;
+  clouds: Mesh | null;
+  ring: Mesh;
+  beads: Mesh[];
+};
+
+type RivalView = { node: TransformNode; rig: ShipRig; kind: SimShip["kind"]; flash: number };
+
+const ORBIT_END = 8.4;
+const GROUND_END = 13.2;
+const TAKEOFF_END = 7.3;
+const WALK_RADIUS = 22;
+
+const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const smooth = (t: number) => {
+  const x = clamp(t, 0, 1);
+  return x * x * (3 - 2 * x);
+};
+const smoother = (t: number) => {
+  const x = clamp(t, 0, 1);
+  return x * x * x * (x * (x * 6 - 15) + 10);
+};
+const norm = (a: number, b: number, t: number) => clamp((t - a) / (b - a), 0, 1);
+
+function wrapAngle(a: number) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
 }
 
-function material(scene: Scene, name: string, diffuse: Color3, emissive?: Color3, alpha = 1, options: SurfaceOptions = {}) {
-  return pbr(scene, name, diffuse, { roughness: 0.55, ...options, emissive: emissive ?? Color3.Black(), alpha });
+/** Piecewise key sampling with smooth easing: keys are [time, ...values]. */
+function sampleKeys(t: number, keys: number[][]) {
+  if (t <= keys[0][0]) return keys[0].slice(1);
+  for (let i = 0; i < keys.length - 1; i += 1) {
+    const [t0, ...a] = keys[i];
+    const [t1, ...b] = keys[i + 1];
+    if (t <= t1) {
+      const k = smooth((t - t0) / (t1 - t0));
+      return a.map((v, j) => lerp(v, b[j], k));
+    }
+  }
+  return keys[keys.length - 1].slice(1);
 }
 
-function terrainMaterial(scene: Scene, name: string, url: string, tint: Color3, repetitions = 5) {
-  return naturalSurface(scene, name, url, tint, repetitions);
+function rotateAround(v: Vector3, axis: Vector3, angle: number) {
+  return Vector3.TransformNormal(v, Matrix.RotationAxis(axis, angle));
+}
+
+function lookQuaternion(forward: Vector3, up: Vector3) {
+  return Quaternion.FromLookDirectionLH(forward.normalizeToNew(), up.normalizeToNew());
 }
 
 function texturedSky(scene: Scene, name: string, brightness: number) {
-  // Emissive textures add to emissiveColor, so brightness is controlled by the texture level.
   const mat = unlit(scene, name, Color3.Black());
-  mat.emissiveTexture = new Texture(assets.nebula, scene, false, false);
+  mat.emissiveTexture = nebulaTexture(scene, assets.nebula);
   mat.emissiveTexture.level = brightness;
   return mat;
-}
-
-function setMaterial(node: TransformNode, mat: PBRMaterial) {
-  node.getChildMeshes(false).forEach((mesh) => {
-    mesh.material = mat;
-  });
-}
-
-function createShip(scene: Scene, parent: TransformNode, damaged = false) {
-  const ship = new TransformNode("kestrel-ship", scene);
-  ship.parent = parent;
-
-  const hullMat = material(scene, "ship-hull", damaged ? Color3.FromHexString("#7a736c") : Color3.FromHexString("#d7dadc"), undefined, 1, {
-    metallic: 0.12,
-    roughness: damaged ? 0.62 : 0.38,
-    clearCoat: damaged ? 0 : 0.6,
-  });
-  const darkMat = material(scene, "ship-trim", Color3.FromHexString("#23272b"), undefined, 1, { metallic: 0.9, roughness: 0.42 });
-  const glassMat = material(scene, "ship-glass", Color3.FromHexString("#0a1a24"), CYAN.scale(0.05), 1, { metallic: 0.1, roughness: 0.04, clearCoat: 1 });
-  const engineMat = material(scene, "ship-engine", Color3.FromHexString("#1a0c05"), new Color3(4.2, 1.9, 0.7), 0.92, { roughness: 1 });
-  const accentMat = material(scene, "ship-ceramic-accent", Color3.FromHexString("#9c4a2a"), undefined, 1, { roughness: 0.7 });
-
-  const hull = MeshBuilder.CreateBox("ship-hull", { width: 2.2, height: 0.55, depth: 4.4 }, scene);
-  hull.scaling.z = 0.88;
-  hull.parent = ship;
-  hull.material = hullMat;
-
-  const nose = MeshBuilder.CreateCylinder("ship-nose", { height: 1.8, diameterTop: 0.05, diameterBottom: 1.7, tessellation: 4 }, scene);
-  nose.rotation.x = Math.PI / 2;
-  nose.rotation.z = Math.PI / 4;
-  nose.position.z = 2.7;
-  nose.parent = ship;
-  nose.material = hullMat;
-
-  const cockpit = MeshBuilder.CreateSphere("cockpit", { diameter: 1.25, segments: 24 }, scene);
-  cockpit.scaling.set(0.75, 0.42, 1.2);
-  cockpit.position.set(0, 0.52, 0.75);
-  cockpit.parent = ship;
-  cockpit.material = glassMat;
-
-  const spine = MeshBuilder.CreateBox("dorsal-spine", { width: 0.18, height: 0.1, depth: 1.35 }, scene);
-  spine.position.set(0, 0.35, -1.17);
-  spine.parent = ship;
-  spine.material = accentMat;
-
-  for (let index = 0; index < 4; index += 1) {
-    const vent = MeshBuilder.CreateBox(`heat-vent-${index}`, { width: 0.47, height: 0.025, depth: 0.08 }, scene);
-    vent.position.set(0, 0.33, -0.9 - index * 0.27);
-    vent.parent = ship;
-    vent.material = darkMat;
-  }
-
-  for (const side of [-1, 1]) {
-    const wing = MeshBuilder.CreateBox(`wing-${side}`, { width: 2.5, height: 0.16, depth: 2.6 }, scene);
-    wing.position.set(side * 1.7, -0.08, -0.1);
-    wing.rotation.y = side * 0.2;
-    wing.parent = ship;
-    wing.material = hullMat;
-
-    const wingAccent = MeshBuilder.CreateBox(`wing-warning-stripe-${side}`, { width: 1.25, height: 0.025, depth: 0.13 }, scene);
-    wingAccent.position.set(side * 2.05, 0.015, 0.55);
-    wingAccent.rotation.y = side * 0.2;
-    wingAccent.parent = ship;
-    wingAccent.material = accentMat;
-
-    const tip = MeshBuilder.CreateBox(`wing-tip-${side}`, { width: 0.3, height: 0.28, depth: 1.8 }, scene);
-    tip.position.set(side * 2.85, 0.02, -0.25);
-    tip.parent = ship;
-    tip.material = darkMat;
-
-    const engine = MeshBuilder.CreateCylinder(`engine-${side}`, { height: 1.35, diameter: 0.55, tessellation: 32 }, scene);
-    engine.rotation.x = Math.PI / 2;
-    engine.position.set(side * 0.75, -0.08, -2.2);
-    engine.parent = ship;
-    engine.material = darkMat;
-
-    const flame = MeshBuilder.CreateCylinder(`flame-${side}`, { height: 0.75, diameterTop: 0.34, diameterBottom: 0.04, tessellation: 24 }, scene);
-    flame.rotation.x = Math.PI / 2;
-    flame.position.set(side * 0.75, -0.08, -3.08);
-    flame.parent = ship;
-    flame.material = engineMat;
-    noShadow(flame);
-  }
-
-  if (damaged) {
-    ship.rotation.z = -0.09;
-    const smoke = MeshBuilder.CreateSphere("damage-core", { diameter: 0.6, segments: 8 }, scene);
-    smoke.scaling.y = 1.8;
-    smoke.position.set(-0.75, 0.9, -1.5);
-    smoke.parent = ship;
-    smoke.material = material(scene, "damage-glow", CORAL.scale(0.28), new Color3(2.4, 0.6, 0.25), 0.7);
-    noShadow(smoke);
-  }
-  return ship;
-}
-
-function createExplorer(scene: Scene, parent: TransformNode) {
-  const explorer = new TransformNode("explorer", scene);
-  explorer.parent = parent;
-  const suit = material(scene, "explorer-suit", Color3.FromHexString("#d9d6cf"), undefined, 1, { roughness: 0.82 });
-  const trim = material(scene, "explorer-trim", Color3.FromHexString("#a6481f"), undefined, 1, { roughness: 0.75 });
-  const visor = material(scene, "explorer-visor", Color3.FromHexString("#c9cdd0"), undefined, 1, { roughness: 0.5, metallic: 0.2 });
-  const joint = material(scene, "explorer-joints", Color3.FromHexString("#34444c"), undefined, 1, { roughness: 0.6, metallic: 0.4 });
-
-  const torso = MeshBuilder.CreateCapsule("explorer-torso", { height: 1.25, radius: 0.35, tessellation: 20 }, scene);
-  torso.position.y = 1.05;
-  torso.parent = explorer;
-  torso.material = suit;
-
-  const helmet = MeshBuilder.CreateSphere("explorer-helmet", { diameter: 0.62, segments: 20 }, scene);
-  helmet.position.set(0, 1.83, 0);
-  helmet.parent = explorer;
-  helmet.material = visor;
-
-  const helmetRim = MeshBuilder.CreateTorus("helmet-seal", { diameter: 0.63, thickness: 0.09, tessellation: 32 }, scene);
-  helmetRim.position.set(0, 1.62, 0);
-  helmetRim.parent = explorer;
-  helmetRim.material = suit;
-
-  const faceShield = MeshBuilder.CreateSphere("amber-face-shield", { diameter: 0.49, segments: 20 }, scene);
-  faceShield.scaling.set(0.85, 0.72, 0.23);
-  faceShield.position.set(0, 1.84, 0.28);
-  faceShield.parent = explorer;
-  faceShield.material = material(scene, "face-shield", Color3.FromHexString("#b07a2a"), undefined, 1, { metallic: 1, roughness: 0.05, clearCoat: 1 });
-
-  const pack = MeshBuilder.CreateBox("explorer-pack", { width: 0.55, height: 0.78, depth: 0.3 }, scene);
-  pack.position.set(0, 1.12, -0.31);
-  pack.parent = explorer;
-  pack.material = trim;
-
-  const chest = MeshBuilder.CreateBox("suit-pressure-harness", { width: 0.52, height: 0.11, depth: 0.1 }, scene);
-  chest.position.set(0, 1.27, 0.35);
-  chest.parent = explorer;
-  chest.material = joint;
-
-  for (const side of [-1, 1]) {
-    const limb = MeshBuilder.CreateCylinder(`explorer-leg-${side}`, { height: 0.72, diameter: 0.23, tessellation: 16 }, scene);
-    limb.position.set(side * 0.18, 0.38, 0);
-    limb.parent = explorer;
-    limb.material = suit;
-    const shoulder = MeshBuilder.CreateSphere(`shoulder-plating-${side}`, { diameter: 0.29, segments: 14 }, scene);
-    shoulder.position.set(side * 0.4, 1.35, 0);
-    shoulder.parent = explorer;
-    shoulder.material = suit;
-    const boot = MeshBuilder.CreateBox(`magnetic-boot-${side}`, { width: 0.26, height: 0.18, depth: 0.34 }, scene);
-    boot.position.set(side * 0.19, 0.1, 0.09);
-    boot.parent = explorer;
-    boot.material = joint;
-  }
-  const shadow = MeshBuilder.CreateDisc("explorer-contact-shadow", { radius: 0.65, tessellation: 20 }, scene);
-  shadow.rotation.x = Math.PI / 2;
-  shadow.position.y = 0.015;
-  shadow.parent = explorer;
-  shadow.material = material(scene, "explorer-shadow", Color3.Black(), Color3.Black(), 0.22);
-  noShadow(shadow);
-  return explorer;
-}
-
-function createAlien(scene: Scene, parent: TransformNode, index: number) {
-  const alien = new TransformNode(`alien-${index}`, scene);
-  alien.parent = parent;
-  const shellMat = material(scene, `alien-shell-${index}`, Color3.FromHexString("#1b2024"), TEAL.scale(0.02), 1, { roughness: 0.28, clearCoat: 0.8 });
-  const glowMat = material(scene, `alien-glow-${index}`, Color3.FromHexString("#096b70"), new Color3(0.4, 2.2, 2.3));
-
-  const body = MeshBuilder.CreateSphere(`alien-body-${index}`, { diameter: 1.45, segments: 20 }, scene);
-  body.scaling.set(1.1, 0.55, 0.82);
-  body.position.y = 0.78;
-  body.parent = alien;
-  body.material = shellMat;
-
-  const crest = MeshBuilder.CreatePolyhedron(`alien-crest-${index}`, { type: 1, size: 0.4 }, scene);
-  crest.position.set(0, 1.29, 0.2);
-  crest.scaling.set(0.65, 1.15, 0.48);
-  crest.parent = alien;
-  crest.material = glowMat;
-
-  const head = MeshBuilder.CreateSphere(`alien-head-${index}`, { diameter: 0.68, segments: 18 }, scene);
-  head.scaling.set(0.9, 0.63, 1.12);
-  head.position.set(0, 0.89, 0.73);
-  head.parent = alien;
-  head.material = shellMat;
-
-  for (let plateIndex = 0; plateIndex < 3; plateIndex += 1) {
-    const plate = MeshBuilder.CreateSphere(`chitin-plate-${index}-${plateIndex}`, { diameter: 0.55, segments: 14 }, scene);
-    plate.scaling.set(1.65 - plateIndex * 0.2, 0.18, 0.42);
-    plate.position.set(0, 1.19, -0.44 + plateIndex * 0.36);
-    plate.parent = alien;
-    plate.material = shellMat;
-  }
-
-  for (const side of [-1, 1]) {
-    const eye = MeshBuilder.CreateSphere(`alien-eye-${index}-${side}`, { diameter: 0.15, segments: 8 }, scene);
-    eye.position.set(side * 0.22, 0.98, 1.09);
-    eye.parent = alien;
-    eye.material = glowMat;
-    const jaw = MeshBuilder.CreateCylinder(`alien-mandible-${index}-${side}`, { height: 0.44, diameterTop: 0.03, diameterBottom: 0.12, tessellation: 5 }, scene);
-    jaw.rotation.x = Math.PI / 3;
-    jaw.rotation.z = side * 0.18;
-    jaw.position.set(side * 0.29, 0.58, 1.14);
-    jaw.parent = alien;
-    jaw.material = shellMat;
-    for (let legIndex = 0; legIndex < 3; legIndex += 1) {
-      const leg = MeshBuilder.CreateCylinder(`alien-leg-${index}-${side}-${legIndex}`, { height: 1.2, diameterTop: 0.05, diameterBottom: 0.13, tessellation: 10 }, scene);
-      leg.rotation.z = side * (0.75 + legIndex * 0.11);
-      leg.rotation.x = (legIndex - 1) * 0.48;
-      leg.position.set(side * 0.72, 0.42, (legIndex - 1) * 0.42);
-      leg.parent = alien;
-      leg.material = shellMat;
-    }
-  }
-  const shadow = MeshBuilder.CreateDisc(`alien-shadow-${index}`, { radius: 0.88, tessellation: 20 }, scene);
-  shadow.rotation.x = Math.PI / 2;
-  shadow.position.y = 0.02;
-  shadow.parent = alien;
-  shadow.material = material(scene, `alien-shadow-mat-${index}`, Color3.Black(), Color3.Black(), 0.2);
-  noShadow(shadow);
-  return { root: alien, body, health: 2, phase: index * 0.9 } satisfies Enemy;
-}
-
-function createCrystal(scene: Scene, parent: TransformNode, position: Vector3, scale: number, color = CYAN) {
-  const crystal = MeshBuilder.CreateCylinder("crystal", { height: 2.3 * scale, diameterTop: 0.08, diameterBottom: 0.62 * scale, tessellation: 5 }, scene);
-  crystal.position = position.clone();
-  crystal.position.y = 1.1 * scale;
-  crystal.rotation.z = 0.16 * Math.sin(position.x);
-  crystal.parent = parent;
-  crystal.material = material(scene, "crystal-mat", color.scale(0.5), color.scale(0.55), 0.88, { roughness: 0.08, clearCoat: 1 });
-  return crystal;
-}
-
-function createRing(scene: Scene, parent: TransformNode, position: Vector3, radius: number, color: Color3) {
-  const ring = MeshBuilder.CreateTorus("objective-ring", { diameter: radius * 2, thickness: 0.08, tessellation: 48 }, scene);
-  ring.rotation.x = Math.PI / 2;
-  ring.position = position.clone();
-  ring.position.y += 0.06;
-  ring.parent = parent;
-  ring.material = material(scene, "objective-ring-mat", color.scale(0.5), color.scale(1.6));
-  noShadow(ring);
-  return ring;
-}
-
-function createLandingShadow(_scene: Scene, _parent: TransformNode, _position: Vector3) {
-  // Real-time sun shadows now ground the ship; the old painted disc is no longer needed.
 }
 
 function createHud(): UiRefs {
@@ -358,35 +193,41 @@ function createHud(): UiRefs {
     <section class="launch-screen" data-ui="menu">
       <div class="launch-grid"></div>
       <div class="launch-copy">
-        <div class="brand-lockup"><img src="${assets.emblem}" alt="Open Skies ship emblem" /><span>WANDERLIGHT / FLIGHT PROGRAM</span></div>
-        <p class="eyebrow">AN ORIGINAL SPACE-SURVIVAL ADVENTURE</p>
+        <div class="brand-lockup"><img src="${assets.emblem}" alt="Open Skies ship emblem" /><span>WANDERLIGHT / CONQUEST PROGRAM</span></div>
+        <p class="eyebrow">AN ORIGINAL SPACE-CONQUEST ADVENTURE</p>
         <h1>OPEN<br/><em>SKIES</em></h1>
-        <p class="launch-deck">Cross an uncharted system. Repair what breaks. Build below the storm. Clear the path home.</p>
-        <button class="launch-button" type="button" data-start><span>BEGIN EXPEDITION</span><b>01</b></button>
-        <div class="mission-strip"><span>4 STORY MISSIONS</span><span>6 WORLDS</span><span>TOUCH + KEYBOARD</span></div>
+        <p class="launch-deck">Claim the Wanderlight system world by world. Befriend the Lumen, break the Vorthak forge, and beat a rival fleet to the stars.</p>
+        <button class="launch-button" type="button" data-start><span>BEGIN CONQUEST</span><b>01</b></button>
+        <div class="mission-strip"><span>6 WORLDS</span><span>2 CIVILIZATIONS</span><span>RIVAL FLEET</span><span>TOUCH + KEYBOARD</span></div>
       </div>
       <aside class="flight-brief">
         <span class="brief-index">OS–27</span>
-        <p>FLIGHT DIRECTIVE</p>
-        <strong>FRESNO<br/>RETURN VECTOR</strong>
-        <small>Departure clearance granted. Stellar entry prohibited.</small>
+        <p>CONQUEST DIRECTIVE</p>
+        <strong>CLAIM 4<br/>OF 6 WORLDS</strong>
+        <small>The Vorthak hold Kyros and are building warships. Reach four worlds first.</small>
       </aside>
     </section>
     <section class="game-hud is-hidden" data-ui="hud">
       <header class="top-telemetry">
         <div class="game-brand"><span class="brand-mark"></span><div><b>OPEN SKIES</b><small data-ui="location">WANDERLIGHT SYSTEM</small></div></div>
-        <div class="hull-readout"><span>HULL INTEGRITY</span><div class="meter"><i data-ui="hull-fill"></i></div><b data-ui="hull-value">100%</b></div>
+        <div class="hull-readout"><span data-ui="hull-label">HULL INTEGRITY</span><div class="meter"><i data-ui="hull-fill"></i></div><b data-ui="hull-value">100%</b></div>
       </header>
       <aside class="mission-card">
-        <div class="mission-label"><span data-ui="mission-tag">MISSION 01</span><i></i></div>
-        <h2 data-ui="mission-title">FALLEN ORBIT</h2>
-        <p data-ui="objective">Reach Aurelia.</p>
-        <div class="mission-status" data-ui="status">DRIVE CELLS 0 / 3</div>
+        <div class="mission-label"><span data-ui="mission-tag">CONQUEST</span><i></i></div>
+        <h2 data-ui="mission-title">CLAIM THE SYSTEM</h2>
+        <p data-ui="objective">Conquer four worlds.</p>
+        <div class="mission-status" data-ui="status"></div>
       </aside>
       <div class="compass" data-ui="compass"><i></i><span>N</span><b>OBJECTIVE</b></div>
+      <div class="conquest" data-ui="conquest">
+        <div class="conquest-score"><span><b data-ui="score-you">0</b> YOU</span><i></i><span>FIRST TO ${WIN_WORLDS}</span><i></i><span><b data-ui="score-rival">1</b> VORTHAK</span></div>
+        <div class="conquest-pips" data-ui="pips"></div>
+        <div class="conquest-alert" data-ui="alert"></div>
+      </div>
       <div class="proximity" data-ui="prompt"></div>
       <div class="mission-message" data-ui="message"></div>
-      <div class="control-hint"><span>WASD / ARROWS</span><b>MOVE</b><span>E</span><b>INTERACT</b><span>SPACE</span><b>ACTION</b></div>
+      <div class="dialogue" data-ui="dialogue"><b data-ui="dialogue-name"></b><p data-ui="dialogue-text"></p></div>
+      <div class="control-hint"><span>WASD / ARROWS</span><b>MOVE</b><span>E</span><b>INTERACT</b><span>SPACE</span><b>FIRE</b><span>P</span><b>BOOST</b></div>
       <div class="touch-controls" aria-label="Touch game controls">
         <div class="dpad">
           <button type="button" data-hold="up" aria-label="Move up">▲</button>
@@ -395,21 +236,31 @@ function createHud(): UiRefs {
           <button type="button" data-hold="down" aria-label="Move down">▼</button>
         </div>
         <div class="action-pad">
-          <button type="button" class="secondary-action" data-tap="pulse" aria-label="Pulse action"><span>△</span><b data-ui="action-secondary">PULSE</b></button>
+          <button type="button" class="secondary-action" data-tap="pulse" aria-label="Boost or scan"><span>△</span><b data-ui="action-secondary">BOOST</b></button>
           <button type="button" class="primary-action" data-tap="interact" aria-label="Primary action"><span>○</span><b data-ui="action-primary">LAND</b></button>
-          <button type="button" class="fire-action" data-tap="fire" aria-label="Fire action"><span>✦</span><b>FIRE</b></button>
+          <button type="button" class="fire-action" data-tap="fire" aria-label="Fire"><span>✦</span><b>FIRE</b></button>
         </div>
+      </div>
+      <div class="hurt" data-ui="hurt"></div>
+      <div class="cinema">
+        <div class="cine-bar cine-top"></div>
+        <div class="cine-bar cine-bottom"></div>
+        <div class="cine-caption" data-ui="cine-caption"></div>
+        <div class="cine-telemetry" data-ui="cine-telemetry"></div>
+        <button class="cine-skip" type="button" data-tap="interact">SKIP ▸</button>
       </div>
       <div class="rotate-notice">ROTATE FOR WIDER FLIGHT VIEW</div>
     </section>
+    <div class="screen-heat" data-ui="heat"></div>
+    <div class="screen-fade" data-ui="fade"></div>
     <button class="sound-toggle" type="button" data-ui="sound" aria-label="Toggle game sound" title="Toggle music and sound effects">◖)) SOUND ON</button>
     <section class="completion-screen is-hidden" data-ui="completion">
       <div class="completion-orbit"></div>
-      <p>EXPEDITION COMPLETE</p>
-      <h2>WELCOME<br/><em>HOME</em></h2>
-      <div class="landing-stamp"><b>FRESNO SPACEPORT</b><span>CALIFORNIA · EARTH</span></div>
-      <p class="completion-copy">The colony route is secure. The undercaves are holding. Wanderlight Control confirms your landing.</p>
-      <button type="button" onclick="window.location.reload()">FLY AGAIN</button>
+      <p data-ui="end-kicker">CONQUEST COMPLETE</p>
+      <h2 data-ui="end-title">DOMINION</h2>
+      <div class="landing-stamp" data-ui="end-stamp"></div>
+      <p class="completion-copy" data-ui="end-copy"></p>
+      <button type="button" onclick="window.location.reload()">PLAY AGAIN</button>
     </section>
   `;
   document.body.appendChild(root);
@@ -424,6 +275,7 @@ function createHud(): UiRefs {
     objective: find("objective"),
     location: find("location"),
     status: find("status"),
+    hullLabel: find("hull-label"),
     hullFill: find("hull-fill"),
     hullValue: find("hull-value"),
     prompt: find("prompt"),
@@ -431,10 +283,42 @@ function createHud(): UiRefs {
     actionPrimary: find("action-primary"),
     actionSecondary: find("action-secondary"),
     compass: find("compass"),
+    scoreYou: find("score-you"),
+    scoreRival: find("score-rival"),
+    pips: find("pips"),
+    alert: find("alert"),
+    dialogue: find("dialogue"),
+    dialogueName: find("dialogue-name"),
+    dialogueText: find("dialogue-text"),
+    hurt: find("hurt"),
+    cineCaption: find("cine-caption"),
+    cineTelemetry: find("cine-telemetry"),
+    fade: find("fade"),
+    heat: find("heat"),
     completion: find("completion"),
+    endKicker: find("end-kicker"),
+    endTitle: find("end-title"),
+    endStamp: find("end-stamp"),
+    endCopy: find("end-copy"),
     sound: find("sound") as HTMLButtonElement,
   };
 }
+
+const ATMOSPHERE_TINT: Record<DestinationId, [number, number, number]> = {
+  aurelia: [0, 0, 0],
+  ax44: [0.2, 1.0, 0.95],
+  tght5: [0.7, 0.4, 1.1],
+  thalassa: [0.35, 0.6, 1.25],
+  nereid: [0.6, 0.8, 1.1],
+  kyros: [1.3, 0.42, 0.15],
+};
+
+const CAPTIONS: Record<"orbit" | "orbit-airless" | "ground" | "takeoff", Array<[number, string]>> = {
+  orbit: [[0.4, "ORBIT ESTABLISHED"], [1.9, "RETROGRADE · DEORBIT BURN"], [4.0, "BURN COMPLETE · ENTRY ATTITUDE"], [4.9, "ENTRY INTERFACE"], [6.0, "PEAK HEATING · COMMS BLACKOUT"], [7.5, "PLASMA FADING · CLOUD LAYER"]],
+  "orbit-airless": [[0.4, "ORBIT ESTABLISHED"], [1.9, "RETROGRADE · DEORBIT BURN"], [4.0, "NO ATMOSPHERE · POWERED DESCENT"], [6.2, "SURFACE IN VIEW"]],
+  ground: [[0.3, "SUBSONIC · APPROACH"], [3.0, "CLEARED TO LAND"], [5.0, "FLARE · RETRO THRUST"], [6.0, "LANDING GEAR DOWN"], [9.0, "CONTACT"], [10.2, "TOUCHDOWN · ENGINES SAFE"], [11.0, "CARGO RAMP DOWN"]],
+  takeoff: [[0.2, "ENGINES SPOOLING"], [1.6, "LIFTOFF"], [2.6, "GEAR UP"], [4.0, "CLIMBING TO ORBIT"]],
+};
 
 class GameWorld {
   private readonly scene: Scene;
@@ -444,37 +328,57 @@ class GameWorld {
   private readonly audio: AudioManager;
   private readonly ui: UiRefs;
   private readonly demo: boolean;
+  private readonly params = new URLSearchParams(window.location.search);
+  private readonly render: RenderRig;
+  private readonly ambient: HemisphericLight;
   private root: TransformNode;
   private mode: GameMode = "menu";
-  private missionIndex = 0;
-  private hull = 68;
+  private conquest = new Conquest();
+  private time = 0;
+  private frozen = false;
+  private hull = 100;
   private playerHealth = 100;
+  private invulnerable = 0;
   private player: TransformNode | null = null;
-  private damagedShip: TransformNode | null = null;
+  private heading = 0;
+  private fireCooldown = 0;
+  private boostTimer = 0;
+  private messageTime = 0;
+  private alertTime = 0;
+  private lastLocation = "WANDERLIGHT SYSTEM";
+  private uiRemovers: Array<() => void> = [];
+  private skyMeshes: Mesh[] = [];
+  private helmetLamp = false;
+  private boltMats: { player?: ReturnType<typeof unlit>; enemy?: ReturnType<typeof unlit> } = {};
+  private nextId = 1;
+  private endTimer = 0;
+
+  // space
+  private planetViews = new Map<DestinationId, PlanetView>();
   private nearbyDestination: Destination | null = null;
-  private destinationMeshes = new Map<DestinationId, Mesh>();
+  private rivalViews = new Map<number, RivalView>();
+  private yard: { hull: TransformNode; rig: ShipRig; ring: Mesh; light: PointLight } | null = null;
+  private ringMats: Record<string, ReturnType<typeof unlit>> = {};
+
+  // surface
+  private surface: SurfaceState | null = null;
   private collectibles: TransformNode[] = [];
   private buildSites: BuildSite[] = [];
-  private enemies: Enemy[] = [];
+  private hostiles: Hostile[] = [];
   private projectiles: Projectile[] = [];
   private salvage = 0;
   private bracesBuilt = 0;
   private survivalTimer = 0;
-  private fireCooldown = 0;
-  private boostTimer = 0;
-  private modeTime = 0;
-  private messageTime = 0;
-  private lastLocation = "WANDERLIGHT SYSTEM";
-  private landedOn: Destination | null = null;
-  private uiRemovers: Array<() => void> = [];
-  private rig: RenderRig;
-  private ambient: HemisphericLight;
-  private skyMeshes: Mesh[] = [];
-  private helmetLamp = false;
+  private obstacles: Obstacle[] = [];
 
-  constructor(scene: Scene, canvas: HTMLCanvasElement, camera: ArcRotateCamera, rig: RenderRig, ambient: HemisphericLight) {
+  // cinematics
+  private seq: Sequence | null = null;
+  private orbit: { planet: Mesh; clouds: Mesh | null; atmosphere: Mesh | null; ship: TransformNode; rig: ShipRig; radius: number; dest: Destination } | null = null;
+  private lastShipPos: Vector3 | null = null;
+
+  constructor(scene: Scene, canvas: HTMLCanvasElement, camera: ArcRotateCamera, render: RenderRig, ambient: HemisphericLight) {
     this.scene = scene;
-    this.rig = rig;
+    this.render = render;
     this.ambient = ambient;
     this.canvas = canvas;
     this.camera = camera;
@@ -483,7 +387,8 @@ class GameWorld {
     this.audio = new AudioManager();
     this.ui = createHud();
     this.input.bindControls(this.ui.root);
-    this.demo = new URLSearchParams(window.location.search).has("demo");
+    this.demo = this.params.has("demo");
+    this.buildPips();
 
     const syncSoundUi = () => {
       this.ui.sound.textContent = this.audio.isEnabled ? "◖)) SOUND ON" : "◖)) SOUND OFF";
@@ -506,41 +411,130 @@ class GameWorld {
     this.uiRemovers.push(() => startButton.removeEventListener("click", start));
 
     this.buildMenuScene();
-    if (this.demo) {
-      const requestedMode = new URLSearchParams(window.location.search).get("demo");
-      const demoMode = requestedMode === "repair" || requestedMode === "cave" || requestedMode === "earth" ? requestedMode : "battle";
-      this.missionIndex = demoMode === "earth" ? 3 : demoMode === "cave" ? 1 : demoMode === "battle" ? 2 : 0;
-      this.start();
-      this.enterMode(demoMode);
-    }
+    if (this.demo) this.runDemo();
   }
 
+  // -------------------------------------------------------------------------
+  // Demo and test hooks (?demo=space|descent|ground|surface|takeoff&world=thalassa&t=6)
+  // -------------------------------------------------------------------------
+
+  private runDemo() {
+    const kind = this.params.get("demo");
+    const worldId = (this.params.get("world") ?? "thalassa") as DestinationId;
+    const dest = DESTINATION_BY_ID[worldId] ?? DESTINATION_BY_ID.thalassa;
+    const t = Number(this.params.get("t") ?? 0);
+    this.ui.menu.classList.add("is-hidden");
+    this.ui.root.querySelector<HTMLElement>(".cosmic-backdrop")?.classList.add("is-hidden");
+    this.ui.hud.classList.remove("is-hidden");
+    // ?ff=60 lets the Vorthak play 60 seconds ahead so screenshots can show their fleet under way.
+    const ff = Number(this.params.get("ff") ?? 0);
+    for (let i = 0; i < ff * 10; i += 1) this.conquest.update(0.1, null);
+    this.conquest.drainEvents();
+    switch (kind) {
+      case "descent":
+        this.beginDescent(dest);
+        this.debugSeek(t);
+        break;
+      case "ground":
+        this.beginDescent(dest);
+        this.debugSeek(ORBIT_END + 0.5);
+        this.debugSeek(t, "ground");
+        break;
+      case "takeoff":
+        this.enterSurface(dest, false);
+        this.beginTakeoff();
+        this.debugSeek(t);
+        break;
+      case "surface":
+        this.enterSurface(dest, false);
+        this.params.has("done") && this.debugComplete();
+        break;
+      default:
+        this.enterSpace(this.params.has("near") ? (this.params.get("near") as DestinationId) : undefined);
+        break;
+    }
+    if (this.params.has("freeze")) this.frozen = true;
+  }
+
+  /** Jump a cinematic to time `t` (seconds) for screenshots; stays frozen afterwards. */
+  debugSeek(t: number, stage?: "ground") {
+    if (!this.seq) return;
+    this.frozen = true;
+    if (stage === "ground" && this.seq.stage !== "ground") this.seq.t = ORBIT_END + 0.01;
+    this.seq.t = stage === "ground" ? ORBIT_END + 0.01 : t;
+    let guard = 0;
+    // Step the sequence in small slices so its state machine runs through every phase.
+    const target = t;
+    if (this.seq.stage === "orbit" && stage !== "ground") {
+      this.seq.t = 0;
+      while (this.seq.t < target && guard++ < 2000) this.stepSequence(0.05);
+    } else {
+      if (stage === "ground") {
+        this.seq.t = ORBIT_END + 0.01;
+        this.stepSequence(0.0);
+        this.seq.t = 0;
+        while (this.seq.t < target && guard++ < 2000) this.stepSequence(0.05);
+      }
+    }
+    if (this.seq && this.seq.kind === "takeoff") {
+      this.seq.t = 0;
+      while (this.seq.t < target && guard++ < 2000) this.stepSequence(0.05);
+    }
+    this.stepSequence(0);
+  }
+
+  debugComplete() {
+    if (this.surface) this.completeMission();
+  }
+
+  debugState() {
+    return {
+      mode: this.mode,
+      owners: { ...this.conquest.owner },
+      ships: this.conquest.ships.map((s) => ({ kind: s.kind, state: s.state, x: s.x, z: s.z, health: s.health })),
+      hull: this.hull,
+      seq: this.seq ? { kind: this.seq.kind, t: this.seq.t, stage: this.seq.stage } : null,
+      hostiles: this.hostiles.length,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // World plumbing
+  // -------------------------------------------------------------------------
+
   private resetRoot() {
+    disposeAllSystems();
     this.root.dispose(false, true);
     this.root = new TransformNode("world-root", this.scene);
     this.player = null;
-    this.damagedShip = null;
+    this.surface = null;
+    this.orbit = null;
+    this.planetViews.clear();
+    this.rivalViews.clear();
+    this.yard = null;
+    this.ringMats = {};
     this.nearbyDestination = null;
-    this.destinationMeshes.clear();
     this.collectibles = [];
     this.buildSites = [];
-    this.enemies = [];
+    this.hostiles = [];
     this.projectiles = [];
-    this.modeTime = 0;
+    this.obstacles = [];
     this.fireCooldown = 0;
     this.skyMeshes = [];
     this.helmetLamp = false;
+    this.boltMats = {};
+    this.lastShipPos = null;
+    this.ui.prompt.classList.remove("is-visible");
+    this.ui.dialogue.classList.remove("is-visible");
+    this.ui.hud.classList.remove("is-cinema");
+    this.ui.heat.style.opacity = "0";
+    this.scene.clearColor = new Color4(0, 0, 0, 1);
+    this.scene.fogMode = Scene.FOGMODE_NONE;
+    this.audio.setRumble(0);
   }
 
-  private setLighting(preset: {
-    sun: number;
-    ambient: number;
-    ambientColor: string;
-    env: number;
-    sunColor?: string;
-    sunDirection?: Vector3;
-  }) {
-    const { sun } = this.rig;
+  private setLighting(preset: LightPreset) {
+    const { sun } = this.render;
     sun.intensity = preset.sun;
     sun.setEnabled(preset.sun > 0);
     sun.diffuse = Color3.FromHexString(preset.sunColor ?? "#fff4e6");
@@ -554,107 +548,198 @@ class GameWorld {
 
   /** After a world is built: real shadows for everything solid, reflections from its sky. */
   private finishWorld() {
-    this.rig.registerShadows(this.root.getChildMeshes(false) as Mesh[]);
-    this.rig.captureEnvironment(this.skyMeshes, this.scene.environmentIntensity);
+    this.render.registerShadows(this.root.getChildMeshes(false) as Mesh[]);
+    this.render.captureEnvironment(this.skyMeshes, this.scene.environmentIntensity);
   }
+
+  private setCameraLimits(cinematic: boolean) {
+    this.camera.lowerRadiusLimit = cinematic ? null : 10;
+    this.camera.upperRadiusLimit = cinematic ? null : 40;
+    this.camera.fov = cinematic ? 0.78 : 0.7;
+  }
+
+  private aimCamera(position: Vector3, target: Vector3) {
+    const d = position.subtract(target);
+    const r = Math.max(0.01, d.length());
+    this.camera.setTarget(target.clone());
+    this.camera.alpha = Math.atan2(d.z, d.x);
+    this.camera.beta = Math.acos(clamp(d.y / r, -1, 1));
+    this.camera.radius = r;
+  }
+
+  private gameplayCamera(alpha: number, beta: number, radius: number) {
+    this.camera.alpha = alpha;
+    this.camera.beta = beta;
+    this.camera.radius = radius;
+  }
+
+  // -------------------------------------------------------------------------
+  // HUD helpers
+  // -------------------------------------------------------------------------
+
+  private buildPips() {
+    this.ui.pips.innerHTML = DESTINATIONS.map(
+      (d) => `<span class="pip" data-world="${d.id}" data-owner="none" style="--p:0"><i></i><b>${d.name}</b></span>`,
+    ).join("");
+  }
+
+  private refreshScoreboard() {
+    this.ui.scoreYou.textContent = String(this.conquest.count("player"));
+    this.ui.scoreRival.textContent = String(this.conquest.count("rival"));
+    this.ui.pips.querySelectorAll<HTMLElement>(".pip").forEach((pip) => {
+      const id = pip.dataset.world as DestinationId;
+      const owner = this.conquest.owner[id];
+      if (pip.dataset.owner !== owner) pip.dataset.owner = owner;
+      const progress = owner === "none" ? this.conquest.claim[id] : owner === "rival" ? this.conquest.liberation[id] : 0;
+      pip.style.setProperty("--p", String(Math.round(progress * 100)));
+      pip.classList.toggle("is-claiming", owner === "none" && progress > 0.02);
+      pip.classList.toggle("is-freeing", owner === "rival" && progress > 0.02);
+      pip.classList.toggle("is-here", this.surface?.dest.id === id);
+    });
+  }
+
+  private flash(text: string, duration = 1.7) {
+    this.ui.message.textContent = text;
+    this.ui.message.classList.add("is-visible");
+    this.messageTime = duration;
+  }
+
+  private alert(text: string, tone: "warn" | "good" | "info" = "info", seconds = 5) {
+    this.ui.alert.textContent = text;
+    this.ui.alert.dataset.tone = tone;
+    this.ui.alert.classList.add("is-visible");
+    this.alertTime = seconds;
+  }
+
+  private say(name: string, text: string, seconds = 5) {
+    this.ui.dialogueName.textContent = name;
+    this.ui.dialogueText.textContent = text;
+    this.ui.dialogue.classList.add("is-visible");
+    if (this.surface) this.surface.dialogueTimer = seconds;
+  }
+
+  private setPrompt(text: string | null) {
+    if (text) {
+      this.ui.prompt.textContent = text;
+      this.ui.prompt.classList.add("is-visible");
+    } else {
+      this.ui.prompt.classList.remove("is-visible");
+    }
+  }
+
+  private hurtFlash(amount = 0.55) {
+    this.ui.hurt.style.opacity = String(amount);
+  }
+
+  private updateHud() {
+    const spaceLike = this.mode === "space";
+    const dest = this.surface?.dest;
+    this.ui.location.textContent = this.lastLocation;
+    this.ui.hullLabel.textContent = spaceLike ? "HULL INTEGRITY" : "SUIT INTEGRITY";
+    const value = spaceLike ? this.hull : this.playerHealth;
+    this.ui.hullFill.style.width = `${clamp(value, 0, 100)}%`;
+    this.ui.hullValue.textContent = `${Math.round(value)}%`;
+    if (this.mode === "space") {
+      this.ui.missionTag.textContent = "CONQUEST";
+      this.ui.missionTitle.textContent = "CLAIM THE SYSTEM";
+      this.ui.objective.textContent = `Land on a world to conquer it. Hold orbit beside a world to block a Vorthak claim. First to ${WIN_WORLDS} of 6 wins.`;
+    } else if (dest) {
+      this.ui.missionTag.textContent = dest.missionTag;
+      this.ui.missionTitle.textContent = dest.missionTitle;
+      this.ui.objective.textContent = this.surface?.done ? `${dest.name} is yours. Return to the Kestrel to lift off.` : dest.missionBrief;
+    }
+    this.refreshScoreboard();
+  }
+
+  // -------------------------------------------------------------------------
+  // Menu
+  // -------------------------------------------------------------------------
 
   private start() {
     this.ui.menu.classList.add("is-hidden");
     this.ui.root.querySelector<HTMLElement>(".cosmic-backdrop")?.classList.add("is-hidden");
     this.ui.hud.classList.remove("is-hidden");
     this.canvas.focus();
-    this.enterMode("space");
+    this.enterSpace();
     this.flash("FLIGHT SYSTEMS ONLINE", 2.4);
+    this.alert(`VORTHAK FLEET ARMING AT KYROS · CLAIM ${WIN_WORLDS} WORLDS FIRST`, "warn", 7);
   }
 
   private buildMenuScene() {
     this.setLighting({ sun: 3.4, ambient: 0.12, ambientColor: "#8fb4d8", env: 0.9, sunColor: "#ffe9d2", sunDirection: new Vector3(-0.7, -0.35, 0.6) });
     const sky = MeshBuilder.CreateSphere("menu-sky", { diameter: 500, segments: 32, sideOrientation: Mesh.BACKSIDE }, this.scene);
-    const skyMat = texturedSky(this.scene, "menu-sky-mat", 0.55);
-    sky.material = skyMat;
+    sky.material = texturedSky(this.scene, "menu-sky-mat", 0.55);
     sky.infiniteDistance = true;
     sky.parent = this.root;
     noShadow(sky);
     this.skyMeshes.push(sky);
-    const ship = createShip(this.scene, this.root);
-    ship.position.set(5, 0, 0);
-    ship.rotation.set(0.2, -0.55, -0.08);
-    ship.scaling.setAll(1.65);
+    const ship = createShip(this.scene, this.root, { style: "kestrel" });
+    ship.position.set(4.6, 0, 0);
+    ship.rotation.set(0.18, -0.65, -0.12);
+    ship.scaling.setAll(1.15);
+    getRig(ship)?.setThrottle(0.35);
     this.player = ship;
+    const foe = createShip(this.scene, this.root, { style: "vorthak" });
+    foe.position.set(12, 3.5, 14);
+    foe.rotation.set(0.1, 2.6, 0.25);
+    foe.scaling.setAll(0.9);
+    getRig(foe)?.setThrottle(0.3);
     this.camera.alpha = -0.55;
-    this.camera.beta = 1.15;
-    this.camera.radius = 13;
-    this.camera.setTarget(new Vector3(4, 0, 0));
+    this.camera.beta = 1.18;
+    this.camera.radius = 17;
+    this.camera.setTarget(new Vector3(6, 0, 3));
     this.finishWorld();
   }
 
-  private enterMode(mode: GameMode, destination?: Destination) {
-    this.mode = mode;
-    this.audio.setEngineActive(mode === "space" || mode === "earth");
-    this.landedOn = destination ?? this.landedOn;
+  // -------------------------------------------------------------------------
+  // SPACE
+  // -------------------------------------------------------------------------
+
+  private enterSpace(near?: DestinationId) {
+    this.mode = "space";
+    this.seq = null;
+    this.audio.setEngineActive(true);
     this.resetRoot();
-    switch (mode) {
-      case "space":
-        this.buildSpace();
-        break;
-      case "repair":
-        this.buildRepairWorld();
-        break;
-      case "explore":
-        this.buildExploreWorld(destination!);
-        break;
-      case "cave":
-        this.buildCaveWorld();
-        break;
-      case "battle":
-        this.buildBattleWorld();
-        break;
-      case "earth":
-        this.buildEarthWorld();
-        break;
-      case "complete":
-        this.completeGame();
-        break;
-      default:
-        break;
-    }
-    if (this.player) {
-      this.camera.setTarget(this.player.position.add(new Vector3(0, mode === "space" ? 0 : 0.7, 0)));
-    }
-    if (this.helmetLamp && this.player) {
-      const lamp = new SpotLight("helmet-lamp", new Vector3(0, 1.9, 0.3), new Vector3(0, -0.45, 1), Math.PI / 2.6, 6, this.scene);
-      lamp.diffuse = Color3.FromHexString("#fff3df");
-      lamp.intensity = 220;
-      lamp.parent = this.player;
-      const fill = new PointLight("helmet-fill", new Vector3(0, 2.6, -1.2), this.scene);
-      fill.diffuse = Color3.FromHexString("#cfe8ff");
-      fill.intensity = 14;
-      fill.parent = this.player;
-    }
-    if (mode !== "complete") this.finishWorld();
-    this.updateMissionUi();
+    this.setCameraLimits(false);
+    this.buildSpace(near);
+    this.finishWorld();
+    this.ui.hud.classList.remove("is-cinema");
+    this.ui.actionPrimary.textContent = "LAND";
+    this.ui.actionSecondary.textContent = "BOOST";
+    this.setFade(0);
   }
 
-  private buildSpace() {
+  private ringMaterial(key: "none" | "player" | "rival") {
+    if (!this.ringMats[key]) {
+      const color = key === "player" ? new Color3(0.2, 2.2, 2.4) : key === "rival" ? new Color3(2.6, 0.45, 0.35) : new Color3(0.28, 0.4, 0.45);
+      this.ringMats[key] = unlit(this.scene, `ring-${key}`, color);
+    }
+    return this.ringMats[key];
+  }
+
+  private beadMaterial(key: "off" | "rival" | "player") {
+    const id = `bead-${key}`;
+    if (!this.ringMats[id]) {
+      const color = key === "player" ? new Color3(0.3, 2.6, 2.8) : key === "rival" ? new Color3(3, 0.5, 0.3) : new Color3(0.06, 0.09, 0.11);
+      this.ringMats[id] = unlit(this.scene, id, color);
+    }
+    return this.ringMats[id];
+  }
+
+  private buildSpace(near?: DestinationId) {
     this.lastLocation = "WANDERLIGHT SYSTEM";
-    this.scene.clearColor = new Color4(0, 0, 0, 1);
-    this.scene.fogMode = Scene.FOGMODE_NONE;
     this.camera.alpha = -Math.PI / 2;
     this.camera.beta = 0.94;
     this.camera.radius = 31;
-
-    // In vacuum the only real light is the star: no sky fill, hard terminators on every world.
     this.setLighting({ sun: 0, ambient: 0.16, ambientColor: "#9fb7d6", env: 0.7 });
 
     const sky = MeshBuilder.CreateSphere("milky-way", { diameter: 600, segments: 32, sideOrientation: Mesh.BACKSIDE }, this.scene);
-    const skyMat = texturedSky(this.scene, "milky-way-mat", 0.22);
-    sky.material = skyMat;
+    sky.material = texturedSky(this.scene, "milky-way-mat", 0.22);
     sky.infiniteDistance = true;
     sky.parent = this.root;
     noShadow(sky);
     this.skyMeshes.push(sky);
 
-    // HDR emissive values above 1.0 feed the bloom pass so the star actually dazzles.
     const star = MeshBuilder.CreateSphere("forbidden-star", { diameter: 9, segments: 48 }, this.scene);
     star.parent = this.root;
     const starMat = unlit(this.scene, "star", new Color3(1.5, 0.55, 0.1));
@@ -684,388 +769,276 @@ class GameWorld {
       noShadow(dust);
     }
 
-    const missionTarget = MISSION_TARGETS[this.missionIndex];
-    DESTINATIONS.forEach((destination, index) => {
-      const body = MeshBuilder.CreateSphere(`body-${destination.id}`, { diameter: destination.radius * 2, segments: 64 }, this.scene);
-      body.position = destination.position.clone();
+    DESTINATIONS.forEach((dest, index) => {
+      const maps = planetMaps(this.scene, dest.id, "low");
+      const body = MeshBuilder.CreateSphere(`body-${dest.id}`, { diameter: dest.radius * 2, segments: 64 }, this.scene);
+      body.position = dest.position.clone();
       body.parent = this.root;
-      if (destination.id !== "earth") {
-        const terrain = destination.type === "MOON" ? assets.terrain.regolith : assets.terrain.basalt;
-        const planetMat = terrainMaterial(this.scene, `planet-${destination.id}`, terrain, destination.color.scale(2.4), 2);
-        planetMat.roughness = 0.95;
-        body.material = planetMat;
-      } else {
-        const { surface, clouds: cloudTexture } = earthTextures(this.scene);
-        const earthMat = material(this.scene, "earth-surface", Color3.White(), undefined, 1, { roughness: 0.55 });
-        earthMat.albedoTexture = surface;
-        body.material = earthMat;
-        const clouds = MeshBuilder.CreateSphere("earth-clouds", { diameter: destination.radius * 2.03, segments: 64 }, this.scene);
-        clouds.parent = body;
-        const cloudMat = material(this.scene, "earth-atmosphere-clouds", Color3.White(), undefined, 1, { roughness: 1 });
-        cloudMat.albedoTexture = cloudTexture;
-        cloudMat.useAlphaFromAlbedoTexture = true;
-        cloudMat.transparencyMode = 2;
-        clouds.material = cloudMat;
+      const mat = pbr(this.scene, `planet-${dest.id}`, Color3.White(), { roughness: dest.water ? 0.4 : 0.9 });
+      mat.albedoTexture = maps.albedo;
+      if (maps.emissive) {
+        mat.emissiveTexture = maps.emissive;
+        mat.emissiveColor = new Color3(1, 1, 1).scale(dest.id === "kyros" ? 1.5 : 0.9);
+      }
+      body.material = mat;
+      let clouds: Mesh | null = null;
+      if (maps.clouds) {
+        clouds = MeshBuilder.CreateSphere(`clouds-${dest.id}`, { diameter: dest.radius * 2.04, segments: 48 }, this.scene);
+        clouds.parent = this.root;
+        clouds.position = dest.position.clone();
+        const cm = pbr(this.scene, `clouds-${dest.id}`, Color3.White(), { roughness: 1 });
+        cm.albedoTexture = maps.clouds;
+        cm.useAlphaFromAlbedoTexture = true;
+        cm.transparencyMode = 2;
+        clouds.material = cm;
         noShadow(clouds);
       }
-      this.destinationMeshes.set(destination.id, body);
-
-      const atmosphere = MeshBuilder.CreateSphere(`atmosphere-${destination.id}`, { diameter: destination.radius * 2.12, segments: 48 }, this.scene);
-      atmosphere.position = destination.position.clone();
-      atmosphere.parent = this.root;
-      const airless = destination.type === "MOON";
-      const limb = destination.id === "earth" ? new Color3(0.35, 0.6, 1.2) : destination.accent;
-      atmosphere.material = atmosphereMaterial(this.scene, `atmosphere-mat-${destination.id}`, limb, airless ? 0.12 : 0.55);
-      noShadow(atmosphere);
-
-      const orbit = MeshBuilder.CreateTorus(`orbit-${destination.id}`, { diameter: destination.position.length() * 2, thickness: 0.025, tessellation: 96 }, this.scene);
+      if (dest.atmosphere) {
+        const air = MeshBuilder.CreateSphere(`atmosphere-${dest.id}`, { diameter: dest.radius * 2.16, segments: 48 }, this.scene);
+        air.position = dest.position.clone();
+        air.parent = this.root;
+        const t = ATMOSPHERE_TINT[dest.id];
+        air.material = atmosphereMaterial(this.scene, `atmo-${dest.id}`, new Color3(t[0], t[1], t[2]), dest.type === "MOON" ? 0.4 : 0.6);
+        noShadow(air);
+      }
+      const orbit = MeshBuilder.CreateTorus(`orbit-${dest.id}`, { diameter: dest.position.length() * 2, thickness: 0.025, tessellation: 96 }, this.scene);
       orbit.rotation.x = Math.PI / 2;
       orbit.parent = this.root;
-      orbit.material = material(this.scene, `orbit-mat-${index}`, Color3.Black(), CYAN.scale(0.22), 0.35);
+      orbit.material = pbr(this.scene, `orbit-mat-${index}`, Color3.Black(), { emissive: CYAN.scale(0.2), alpha: 0.32 });
       noShadow(orbit);
 
-      if (destination.id === missionTarget) {
-        const ring = createRing(this.scene, this.root, destination.position, destination.radius + 1.2, AMBER);
-        ring.position.y = 0;
+      // Ownership ring with claim beads
+      const ring = MeshBuilder.CreateTorus(`own-ring-${dest.id}`, { diameter: (dest.radius + 1.15) * 2, thickness: 0.07, tessellation: 64 }, this.scene);
+      ring.position = dest.position.clone();
+      ring.parent = this.root;
+      ring.material = this.ringMaterial("none");
+      noShadow(ring);
+      const beads: Mesh[] = [];
+      for (let b = 0; b < 24; b += 1) {
+        const a = (b / 24) * Math.PI * 2;
+        const bead = MeshBuilder.CreateSphere("claim-bead", { diameter: 0.2, segments: 6 }, this.scene);
+        bead.position.set(dest.position.x + Math.cos(a) * (dest.radius + 1.6), 0, dest.position.z + Math.sin(a) * (dest.radius + 1.6));
+        bead.parent = this.root;
+        bead.material = this.beadMaterial("off");
+        noShadow(bead);
+        beads.push(bead);
       }
-
-      if (destination.id === "nereid") {
-        const moon = MeshBuilder.CreateSphere("nereid-moonlet", { diameter: 0.65, segments: 24 }, this.scene);
-        moon.parent = body;
-        moon.position.set(2.7, 0.4, 0);
-        moon.material = terrainMaterial(this.scene, "nereid-moonlet-mat", assets.terrain.regolith, WHITE.scale(0.7), 1);
-      }
+      this.planetViews.set(dest.id, { body, clouds, ring, beads });
     });
 
-    const ship = createShip(this.scene, this.root);
-    const departure = this.missionIndex === 0 ? new Vector3(0, 0.7, -13) : DESTINATIONS[Math.max(0, this.missionIndex - 1)].position.scale(0.78);
-    ship.position = departure;
-    ship.rotation.y = Math.PI;
+    // The player's ship
+    const ship = createShip(this.scene, this.root, { style: "kestrel" });
+    ship.scaling.setAll(0.62);
+    const start = near
+      ? DESTINATION_BY_ID[near].position.clone().scale(1).add(DESTINATION_BY_ID[near].position.normalizeToNew().scale(-(DESTINATION_BY_ID[near].radius + 3.6)))
+      : new Vector3(0, 0.7, -13);
+    start.y = 0.7;
+    ship.position = start;
+    this.heading = Math.PI;
+    ship.rotation.y = this.heading;
     this.player = ship;
-    this.hull = this.missionIndex === 0 ? 68 : 100;
-    this.ui.actionPrimary.textContent = "LAND";
-    this.ui.actionSecondary.textContent = "PULSE";
+
+    // Vorthak shipyard orbiting Kyros
+    this.buildYard();
+    this.syncRivalMeshes(0);
   }
 
-  private createSurfaceBase(color: Color3, accent: Color3, textureUrl: string, cavern = false) {
-    const haze = cavern ? Color3.FromHexString("#050c0e") : Color3.Lerp(color.scale(0.9), Color3.FromHexString("#8a929a"), 0.35);
-    this.scene.fogMode = Scene.FOGMODE_EXP2;
-    this.scene.fogDensity = cavern ? 0.03 : 0.0095;
-    this.scene.fogColor = haze;
-    this.scene.clearColor = Color4.FromColor3(haze, 1);
-
-    // Low, warm sun raking across the ground gives long shadows and readable relief.
-    this.setLighting(
-      cavern
-        ? { sun: 1.6, ambient: 0.85, ambientColor: "#6fb3b4", env: 0.3, sunColor: "#9fd8d8", sunDirection: new Vector3(0.1, -1, 0.25) }
-        : { sun: 3.4, ambient: 0.55, ambientColor: Color3.Lerp(color, WHITE, 0.4).toHexString(), env: 0.55, sunColor: "#ffe7cf", sunDirection: new Vector3(-0.55, -0.55, 0.62) },
-    );
-
-    const seed = textureUrl.length + Math.round(color.r * 100);
-    const groundMat = terrainMaterial(this.scene, "ground-surface", textureUrl, Color3.FromHexString("#c9cdd0"), 14);
-    const ground = createTerrain(this.scene, "textured-surface", 160, 160, 180, (x, z) => {
-      const r = Math.hypot(x, z);
-      // Keep the walkable basin flat, then rise into ridged, eroded highlands.
-      const rim = smoothstep(cavern ? 21 : 26, cavern ? 30 : 60, r);
-      const mountains = ridged(x * 0.028, z * 0.028, 5, seed) * (cavern ? 26 : 30);
-      const rolling = fbm(x * 0.05, z * 0.05, 4, seed + 3) * 4;
-      const ripple = (fbm(x * 0.35, z * 0.35, 2, seed + 9) - 0.5) * 0.12 * smoothstep(8, 22, r);
-      return rim * (mountains + rolling) + ripple;
-    });
-    ground.parent = this.root;
-    ground.material = groundMat;
-    noShadow(ground);
-
-    const rubbleMat = terrainMaterial(this.scene, "terrain-rubble", textureUrl, Color3.FromHexString("#a1a6a8"), 1);
-
-    if (!cavern) {
-      const sky = MeshBuilder.CreateSphere("distant-nebula-sky", { diameter: 420, segments: 32, sideOrientation: Mesh.BACKSIDE }, this.scene);
-      sky.parent = this.root;
-      const skyMat = texturedSky(this.scene, "sky-panorama", 0.45);
-      sky.material = skyMat;
-      sky.infiniteDistance = true;
-      noShadow(sky);
-      this.skyMeshes.push(sky);
-    } else {
-      // A rock ceiling: the cave is now actually enclosed.
-      // Heights hang downward once flipped: stalactite-like drapes over the basin.
-      const roof = createTerrain(this.scene, "cave-ceiling", 120, 120, 90, (x, z) => ridged(x * 0.09, z * 0.09, 4, seed + 5) * 6);
-      roof.rotation.x = Math.PI;
-      roof.position.y = 24;
-      roof.parent = this.root;
-      roof.material = rubbleMat;
-      noShadow(roof);
+  private buildYard() {
+    const kyros = DESTINATION_BY_ID.kyros.position;
+    const node = new TransformNode("yard", this.scene);
+    node.parent = this.root;
+    node.position.set(kyros.x + 6.5, 0.4, kyros.z + 4.8);
+    const iron = pbr(this.scene, "yard-iron", new Color3(0.18, 0.18, 0.2), { metallic: 0.7, roughness: 0.45 });
+    const glow = pbr(this.scene, "yard-glow", new Color3(0.2, 0.02, 0.01), { emissive: new Color3(3, 0.35, 0.2) });
+    const ring = MeshBuilder.CreateTorus("yard-ring", { diameter: 4.6, thickness: 0.2, tessellation: 40 }, this.scene);
+    ring.parent = node;
+    ring.rotation.x = Math.PI / 2;
+    ring.material = iron;
+    const inner = MeshBuilder.CreateTorus("yard-ring-glow", { diameter: 4.0, thickness: 0.06, tessellation: 40 }, this.scene);
+    inner.parent = node;
+    inner.rotation.x = Math.PI / 2;
+    inner.material = glow;
+    noShadow(inner);
+    for (let i = 0; i < 4; i += 1) {
+      const arm = MeshBuilder.CreateBox("yard-arm", { width: 2.6, height: 0.14, depth: 0.14 }, this.scene);
+      arm.parent = node;
+      arm.rotation.y = (i / 4) * Math.PI;
+      arm.material = iron;
     }
-
-    // Scattered weathered boulders, half-buried like real talus.
-    for (let i = 0; i < 52; i += 1) {
-      const angle = i * 2.39996;
-      const radius = 6 + ((i * 7) % 26);
-      const size = 0.25 + (i % 6) * 0.2 + (i % 11 === 0 ? 0.9 : 0);
-      const rock = createRock(this.scene, `rock-${i}`, size, i + seed);
-      rock.position.set(Math.cos(angle) * radius, size * 0.18, Math.sin(angle) * radius);
-      rock.rotation.set((i * 0.17) % 0.4, i * 0.31, (i * 0.12) % 0.3);
-      rock.parent = this.root;
-      rock.material = rubbleMat;
-    }
-    // Fine gravel close to the player sells the scale.
-    for (let i = 0; i < 70; i += 1) {
-      const angle = i * 1.618 * Math.PI;
-      const radius = 2 + ((i * 13) % 24);
-      const pebble = createRock(this.scene, `pebble-${i}`, 0.06 + (i % 4) * 0.03, i * 3 + seed);
-      pebble.position.set(Math.cos(angle) * radius, 0.02, Math.sin(angle) * radius);
-      pebble.parent = this.root;
-      pebble.material = rubbleMat;
-      noShadow(pebble);
-    }
-
-    for (let i = 0; i < 13; i += 1) {
-      const angle = i * 1.93;
-      const radius = 9 + (i % 6) * 2.2;
-      createCrystal(this.scene, this.root, new Vector3(Math.cos(angle) * radius, 0, Math.sin(angle) * radius), 0.6 + (i % 3) * 0.28, accent);
-    }
-
-    if (cavern) {
-      for (let i = 0; i < 14; i += 1) {
-        const angle = (i / 14) * Math.PI * 2;
-        const column = createRock(this.scene, `cave-wall-${i}`, 2.6, i * 7 + seed);
-        column.scaling.set(1, 3.4, 1);
-        column.position.set(Math.cos(angle) * 22, 3.4, Math.sin(angle) * 22);
-        column.parent = this.root;
-        column.material = rubbleMat;
-      }
-      // Cyan crystal glow is the only light underground.
-      const caveGlow = new PointLight("crystal-glow", new Vector3(0, 4, 2), this.scene);
-      caveGlow.diffuse = accent;
-      caveGlow.intensity = 260;
-      caveGlow.parent = this.root;
-      this.helmetLamp = true;
-    }
+    const hull = createShip(this.scene, node, { style: "vorthak" });
+    hull.scaling.setAll(0.2);
+    const rig = getRig(hull)!;
+    rig.setThrottle(0);
+    const light = new PointLight("yard-light", new Vector3(0, 1, 0), this.scene);
+    light.diffuse = new Color3(1, 0.3, 0.2);
+    light.intensity = 12;
+    light.range = 8;
+    light.parent = node;
+    const sparks = new TransformNode("yard-sparks", this.scene);
+    sparks.parent = node;
+    sparks.position.set(0, 0.5, 0);
+    createSparks(this.scene, sparks);
+    this.yard = { hull, rig, ring, light };
   }
 
-  private buildRepairWorld() {
-    this.lastLocation = "AURELIA / CRASH SITE";
-    this.scene.clearColor = new Color4(0.04, 0.055, 0.075, 1);
-    this.createSurfaceBase(Color3.FromHexString("#3d4853"), AMBER, assets.terrain.regolith);
-    this.camera.alpha = -Math.PI / 2;
-    this.camera.beta = 1.05;
-    this.camera.radius = 24;
-
-    const ship = createShip(this.scene, this.root, true);
-    ship.position.set(0, 0.62, 8);
-    ship.rotation.y = 0.25;
-    createLandingShadow(this.scene, this.root, ship.position);
-    this.damagedShip = ship;
-
-    const explorer = createExplorer(this.scene, this.root);
-    explorer.position.set(0, 0, -2);
-    this.player = explorer;
-
-    [new Vector3(-8, 0, -4), new Vector3(7, 0, -5), new Vector3(6, 0, 6)].forEach((position, index) => {
-      const cell = new TransformNode(`drive-cell-${index}`, this.scene);
-      cell.position = position;
-      cell.parent = this.root;
-      const core = MeshBuilder.CreateCylinder(`cell-core-${index}`, { height: 0.9, diameter: 0.34, tessellation: 10 }, this.scene);
-      core.position.y = 0.55;
-      core.parent = cell;
-      core.material = material(this.scene, `cell-mat-${index}`, Color3.FromHexString("#8f431e"), AMBER);
-      createRing(this.scene, cell, Vector3.Zero(), 0.72, CYAN);
-      this.collectibles.push(cell);
-    });
-    this.salvage = 0;
-    this.ui.actionPrimary.textContent = "SALVAGE";
-    this.ui.actionSecondary.textContent = "SCAN";
+  private updateYard() {
+    if (!this.yard) return;
+    const active = this.conquest.shipyardActive;
+    const building = this.conquest.raiders.length < TUNING.maxRaiders;
+    const p = building ? this.conquest.buildProgress : 1;
+    this.yard.hull.setEnabled(active);
+    this.yard.hull.scaling.setAll(0.1 + 0.34 * p);
+    this.yard.hull.rotation.y += 0.004;
+    this.yard.light.intensity = active ? 12 : 0;
+    this.yard.ring.material = active ? this.ringMaterial("rival") : this.ringMaterial("player");
   }
 
-  private buildExploreWorld(destination: Destination) {
-    this.lastLocation = `${destination.name} / SURVEY ZONE`;
-    this.createSurfaceBase(destination.color.scale(0.7), destination.accent, destination.type === "MOON" ? assets.terrain.regolith : assets.terrain.basalt);
-    this.camera.alpha = -Math.PI / 2;
-    this.camera.beta = 1.03;
-    this.camera.radius = 25;
-    const ship = createShip(this.scene, this.root);
-    ship.position.set(0, 0.6, 7);
-    createLandingShadow(this.scene, this.root, ship.position);
-    const explorer = createExplorer(this.scene, this.root);
-    explorer.position.set(0, 0, -2);
-    this.player = explorer;
-    this.ui.actionPrimary.textContent = "BOARD";
-    this.ui.actionSecondary.textContent = "SCAN";
-    this.flash(`UNCHARTED WORLD: ${destination.name}`, 2.5);
+  private spaceBolt(from: Vector3, direction: Vector3, friendly: boolean) {
+    const key = friendly ? "player" : "enemy";
+    if (!this.boltMats[key]) this.boltMats[key] = unlit(this.scene, `bolt-${key}`, friendly ? new Color3(0.3, 2.4, 2.8) : new Color3(3, 0.5, 0.3));
+    const bolt = MeshBuilder.CreateCapsule("space-bolt", { height: 1.0, radius: 0.06, tessellation: 8 }, this.scene);
+    bolt.parent = this.root;
+    bolt.position = from.clone();
+    bolt.rotation.set(Math.PI / 2, Math.atan2(direction.x, direction.z), 0);
+    bolt.material = this.boltMats[key]!;
+    noShadow(bolt);
+    this.projectiles.push({ mesh: bolt, velocity: direction.scale(friendly ? 24 : 12), life: friendly ? 1.3 : 2.4, friendly, damage: friendly ? 1 : 7 });
   }
 
-  private buildCaveWorld() {
-    this.lastLocation = "55AX44-B / UNDERCAVES";
-    this.createSurfaceBase(Color3.FromHexString("#132527"), CYAN, assets.terrain.cave, true);
-    this.camera.alpha = -Math.PI / 2;
-    this.camera.beta = 1.0;
-    this.camera.radius = 23;
-    const explorer = createExplorer(this.scene, this.root);
-    explorer.position.set(0, 0, -5);
-    this.player = explorer;
-    const ship = createShip(this.scene, this.root);
-    ship.position.set(0, 0.6, 9);
-    ship.scaling.setAll(0.86);
-    createLandingShadow(this.scene, this.root, ship.position);
-
-    [new Vector3(-7, 0, 2), new Vector3(0, 0, 5), new Vector3(7, 0, 2)].forEach((position, index) => {
-      const marker = new TransformNode(`brace-site-${index}`, this.scene);
-      marker.position = position;
-      marker.parent = this.root;
-      createRing(this.scene, marker, Vector3.Zero(), 1.5, CYAN);
-      for (const side of [-1, 1]) {
-        const ghost = MeshBuilder.CreateBox(`brace-ghost-${index}-${side}`, { width: 0.22, height: 2.2, depth: 0.22 }, this.scene);
-        ghost.position.set(side * 0.9, 1.1, 0);
-        ghost.parent = marker;
-        ghost.material = material(this.scene, `brace-ghost-mat-${index}-${side}`, CYAN.scale(0.35), CYAN.scale(0.5), 0.36);
-      }
-      this.buildSites.push({ marker, position, built: false });
-    });
-    this.bracesBuilt = 0;
-    this.survivalTimer = 0;
-    this.ui.actionPrimary.textContent = "BUILD";
-    this.ui.actionSecondary.textContent = "SHIELD";
-  }
-
-  private buildBattleWorld() {
-    this.lastLocation = "55TGHT5-B / SWARM BASIN";
-    this.createSurfaceBase(Color3.FromHexString("#2a3542"), CYAN, assets.terrain.basalt);
-    this.camera.alpha = -Math.PI / 2;
-    this.camera.beta = 0.94;
-    this.camera.radius = 21;
-    const explorer = createExplorer(this.scene, this.root);
-    explorer.position.set(0, 0, -6);
-    this.player = explorer;
-    const ship = createShip(this.scene, this.root);
-    ship.position.set(0, 0.65, 9);
-    ship.scaling.setAll(0.9);
-    createLandingShadow(this.scene, this.root, ship.position);
-    this.damagedShip = ship;
-
-    for (let i = 0; i < 6; i += 1) {
-      const alien = createAlien(this.scene, this.root, i);
-      const angle = (i / 6) * Math.PI * 2 + 0.3;
-      alien.root.position.set(Math.cos(angle) * (7.5 + (i % 2) * 2), 0, Math.sin(angle) * (7.5 + (i % 2) * 1.5));
-      this.enemies.push(alien);
-    }
-    this.playerHealth = 100;
-    this.ui.actionPrimary.textContent = "BOARD";
-    this.ui.actionSecondary.textContent = "PULSE";
-    this.flash("HOSTILE CONTACT — DEFEND THE ROUTE", 2.8);
-  }
-
-  private buildEarthWorld() {
-    this.lastLocation = "EARTH / FRESNO SPACEPORT";
-    const haze = Color3.FromHexString("#c9cfcf");
-    this.scene.clearColor = Color4.FromColor3(haze, 1);
-    this.scene.fogMode = Scene.FOGMODE_EXP2;
-    this.scene.fogDensity = 0.0075;
-    this.scene.fogColor = haze;
-    this.camera.alpha = -Math.PI / 2;
-    this.camera.beta = 1.1;
-    this.camera.radius = 29;
-
-    // Late-afternoon Central Valley light.
-    this.setLighting({ sun: 3.6, ambient: 0.45, ambientColor: "#a9c6e8", env: 0.8, sunColor: "#fff1dc", sunDirection: new Vector3(-0.6, -0.5, 0.55) });
-    const sky = createSkyDome(this.scene, "california-sky", Color3.FromHexString("#2f6db5"), haze, Color3.FromHexString("#6d6a5c"));
-    sky.parent = this.root;
-    noShadow(sky);
-    this.skyMeshes.push(sky);
-    const sunDisc = MeshBuilder.CreateDisc("sun-disc", { radius: 7, tessellation: 32 }, this.scene);
-    sunDisc.position = new Vector3(0.6, 0.5, -0.55).normalize().scale(180);
-    sunDisc.billboardMode = Mesh.BILLBOARDMODE_ALL;
-    sunDisc.infiniteDistance = true;
-    sunDisc.material = unlit(this.scene, "sun-disc-mat", new Color3(8, 7, 5.5));
-    sunDisc.parent = this.root;
-    noShadow(sunDisc);
-
-    // Flat valley floor around the spaceport, Sierra Nevada foothills behind it.
-    const ground = createTerrain(this.scene, "california-ground", 220, 220, 180, (x, z) => {
-      const valley = Math.max(Math.abs(x) - 22, 0) * 0.6 + Math.max(z - 22, 0);
-      const rise = smoothstep(0, 40, valley);
-      return rise * (ridged(x * 0.02, z * 0.02, 5, 4) * 34 + fbm(x * 0.04, z * 0.04, 3, 8) * 6);
-    });
-    ground.parent = this.root;
-    ground.material = terrainMaterial(this.scene, "california-ground-mat", assets.terrain.california, Color3.FromHexString("#e2dccd"), 22);
-    noShadow(ground);
-
-    const runway = MeshBuilder.CreateGround("fresno-runway", { width: 9, height: 38, subdivisions: 1 }, this.scene);
-    runway.position.y = 0.04;
-    runway.parent = this.root;
-    runway.material = terrainMaterial(this.scene, "runway-mat", assets.terrain.regolith, Color3.FromHexString("#3a3d40"), 4);
-    noShadow(runway);
-    createRing(this.scene, this.root, new Vector3(0, 0.08, 0), 4.2, CYAN);
-
-    const markingMat = material(this.scene, "runway-marking", Color3.FromHexString("#e1dac5"), undefined, 1, { roughness: 0.8 });
-    for (let i = -8; i <= 8; i += 1) {
-      if (Math.abs(i) < 3) continue;
-      const dash = MeshBuilder.CreateGround(`centerline-${i}`, { width: 0.26, height: 1.25 }, this.scene);
-      dash.position.set(0, 0.052, i * 2.1);
-      dash.parent = this.root;
-      dash.material = markingMat;
-      noShadow(dash);
-    }
-
-    for (let i = -8; i <= 8; i += 1) {
-      for (const side of [-1, 1]) {
-        const light = MeshBuilder.CreateSphere(`runway-light-${i}-${side}`, { diameter: 0.22, segments: 6 }, this.scene);
-        light.position.set(side * 4.1, 0.16, i * 2.1);
-        light.parent = this.root;
-        light.material = material(this.scene, `runway-light-mat-${i}-${side}`, CYAN.scale(0.5), (i % 2 === 0 ? CYAN : AMBER).scale(3));
-        noShadow(light);
+  private fireSpace() {
+    if (!this.player || this.fireCooldown > 0) return;
+    this.fireCooldown = 0.22;
+    this.audio.play("shot");
+    let aim = new Vector3(Math.sin(this.heading), 0, Math.cos(this.heading));
+    let best = 24;
+    for (const ship of this.conquest.ships) {
+      const d = Math.hypot(ship.x - this.player.position.x, ship.z - this.player.position.z);
+      if (d < best) {
+        best = d;
+        aim = new Vector3(ship.x - this.player.position.x, 0, ship.z - this.player.position.z).normalize();
       }
     }
-
-    const ship = createShip(this.scene, this.root);
-    ship.position.set(0, 13, 15);
-    ship.rotation.y = Math.PI;
-    this.player = ship;
-    this.ui.actionPrimary.textContent = "GEAR";
-    this.ui.actionSecondary.textContent = "BRAKE";
-    this.flash("FRESNO CONTROL: CLEARED FOR FINAL APPROACH", 3.2);
+    this.heading = Math.atan2(aim.x, aim.z);
+    this.spaceBolt(this.player.position.add(aim.scale(1.5)), aim, true);
   }
 
-  private completeGame() {
-    this.ui.hud.classList.add("is-hidden");
-    this.ui.completion.classList.remove("is-hidden");
-    this.lastLocation = "FRESNO SPACEPORT / LANDED";
-    this.audio.play("complete");
+  private updateSpaceProjectiles(delta: number) {
+    if (!this.player) return;
+    this.projectiles = this.projectiles.filter((p) => {
+      p.life -= delta;
+      p.mesh.position.addInPlace(p.velocity.scale(delta));
+      let alive = p.life > 0;
+      if (alive && p.friendly) {
+        for (const ship of this.conquest.ships) {
+          if (Math.hypot(ship.x - p.mesh.position.x, ship.z - p.mesh.position.z) < (ship.kind === "flagship" ? 1.9 : 1.4)) {
+            const pos = new Vector3(ship.x, 0.7, ship.z);
+            const killed = this.conquest.damageShip(ship.id, p.damage);
+            const view = this.rivalViews.get(ship.id);
+            if (view) view.flash = 0.25;
+            explode(this.scene, pos, killed ? 1.5 : 0.35, new Color3(1, 0.5, 0.2));
+            this.audio.play("impact");
+            if (killed) this.flash(ship.kind === "flagship" ? "VORTHAK FLAGSHIP DESTROYED" : "RAIDER DESTROYED", 1.6);
+            alive = false;
+            break;
+          }
+        }
+      } else if (alive && !p.friendly && this.invulnerable <= 0) {
+        if (Math.hypot(this.player!.position.x - p.mesh.position.x, this.player!.position.z - p.mesh.position.z) < 1.5) {
+          this.hull = Math.max(0, this.hull - p.damage);
+          this.hurtFlash(0.35);
+          explode(this.scene, this.player!.position.add(new Vector3(0, 0.6, 0)), 0.3, new Color3(1, 0.4, 0.2));
+          this.audio.play("impact");
+          alive = false;
+        }
+      }
+      if (!alive) p.mesh.dispose(false, true);
+      return alive;
+    });
+    if (this.hull <= 0) {
+      this.hull = 50;
+      this.invulnerable = 5;
+      this.player.position.set(0, 0.7, -13);
+      this.projectiles.forEach((p) => p.mesh.dispose(false, true));
+      this.projectiles = [];
+      this.flash("HULL BREACH · EMERGENCY JUMP TO SAFE ORBIT", 2.6);
+    }
   }
 
-  private flash(text: string, duration = 1.7) {
-    this.ui.message.textContent = text;
-    this.ui.message.classList.add("is-visible");
-    this.messageTime = duration;
+  private syncRivalMeshes(delta: number) {
+    const seen = new Set<number>();
+    for (const ship of this.conquest.ships) {
+      seen.add(ship.id);
+      let view = this.rivalViews.get(ship.id);
+      if (!view) {
+        const node = createShip(this.scene, this.root, { style: "vorthak" });
+        node.scaling.setAll(ship.kind === "flagship" ? 0.7 : 0.46);
+        view = { node, rig: getRig(node)!, kind: ship.kind, flash: 0 };
+        this.rivalViews.set(ship.id, view);
+      }
+      view.node.position.set(ship.x, 0.7 + Math.sin(this.time * 1.4 + ship.id) * 0.06, ship.z);
+      // Bank into turns
+      const turn = wrapAngle(ship.heading - view.node.rotation.y);
+      view.node.rotation.y = ship.heading;
+      view.node.rotation.z = lerp(view.node.rotation.z, clamp(-turn * 6, -0.5, 0.5), clamp(delta * 4, 0, 1));
+      view.rig.setThrottle(ship.state === "docked" ? 0 : ship.thrust);
+      view.rig.update(this.time);
+      view.flash = Math.max(0, view.flash - delta);
+      view.node.scaling.x = (ship.kind === "flagship" ? 0.7 : 0.46) * (1 + view.flash * 0.25);
+    }
+    this.rivalViews.forEach((view, id) => {
+      if (!seen.has(id)) {
+        view.node.dispose(false, true);
+        this.rivalViews.delete(id);
+      }
+    });
   }
 
-  private updateMissionUi() {
-    const mission = MISSION_COPY[Math.min(this.missionIndex, MISSION_COPY.length - 1)];
-    this.ui.missionTag.textContent = mission.tag;
-    this.ui.missionTitle.textContent = mission.title;
-    this.ui.objective.textContent = mission.objective;
-    this.ui.location.textContent = this.lastLocation;
-    this.ui.hullFill.style.width = `${clamp(this.mode === "battle" || this.mode === "cave" ? this.playerHealth : this.hull, 0, 100)}%`;
-    this.ui.hullValue.textContent = `${Math.round(this.mode === "battle" || this.mode === "cave" ? this.playerHealth : this.hull)}%`;
+  private refreshOwnership() {
+    for (const dest of DESTINATIONS) {
+      const view = this.planetViews.get(dest.id);
+      if (!view) continue;
+      const owner = this.conquest.owner[dest.id];
+      view.ring.material = this.ringMaterial(owner);
+      const claim = this.conquest.claim[dest.id];
+      const free = this.conquest.liberation[dest.id];
+      const lit = owner === "none" ? Math.round(claim * 24) : owner === "rival" ? Math.round(free * 24) : 0;
+      const litMat = owner === "none" ? this.beadMaterial("rival") : this.beadMaterial("player");
+      view.beads.forEach((bead, i) => {
+        bead.material = i < lit ? litMat : this.beadMaterial("off");
+      });
+    }
   }
 
   private updateSpace(delta: number) {
     if (!this.player) return;
+    const rig = getRig(this.player);
+    this.fireCooldown = Math.max(0, this.fireCooldown - delta);
+    this.invulnerable = Math.max(0, this.invulnerable - delta);
     const axis = this.input.axis();
-    const speed = this.input.isHeld("boost") || this.boostTimer > 0 ? 14 : 8;
+    const boosting = this.input.isHeld("boost") || this.boostTimer > 0;
+    const speed = boosting ? 14 : 8;
     const desired = new Vector3(axis.x, 0, axis.y);
+    let turn = 0;
     if (desired.lengthSquared() > 0) {
       desired.normalize();
       this.player.position.addInPlace(desired.scale(speed * delta));
-      this.player.rotation.y = Math.atan2(desired.x, desired.z);
+      const target = Math.atan2(desired.x, desired.z);
+      turn = wrapAngle(target - this.heading);
+      this.heading = wrapAngle(this.heading + turn * clamp(delta * 8, 0, 1));
     }
+    this.player.rotation.y = this.heading;
+    this.player.rotation.z = lerp(this.player.rotation.z, clamp(-turn * 0.45, -0.5, 0.5), clamp(delta * 6, 0, 1));
     this.player.position.x = clamp(this.player.position.x, -37, 37);
     this.player.position.z = clamp(this.player.position.z, -34, 34);
+    rig?.setThrottle(desired.lengthSquared() > 0 ? (boosting ? 1 : 0.6) : 0.12);
+    rig?.update(this.time);
 
     if (this.input.consume("pulse")) {
       this.boostTimer = 2.1;
       this.flash("VECTOR PULSE ENGAGED", 1.2);
     }
     this.boostTimer = Math.max(0, this.boostTimer - delta);
+    if (this.input.consume("fire") || (this.demo && this.params.get("demo") === "space" && this.params.has("shoot") && this.time % 0.4 < delta)) this.fireSpace();
 
     const starDistance = Math.hypot(this.player.position.x, this.player.position.z);
     if (starDistance < 7.2) {
@@ -1079,53 +1052,776 @@ class GameWorld {
       this.flash("STELLAR EXCLUSION ZONE — COURSE REJECTED", 1.1);
     }
 
-    let nearbyDestination: Destination | null = null;
+    this.updateSpaceProjectiles(delta);
+    this.syncRivalMeshes(delta);
+    this.updateYard();
+    this.refreshOwnership();
+
+    let nearby: Destination | null = null;
     let nearestDistance = Number.POSITIVE_INFINITY;
-    for (const destination of DESTINATIONS) {
-      const distance = Vector3.Distance(this.player!.position, destination.position);
-      if (distance < destination.radius + 4 && distance < nearestDistance) {
+    for (const dest of DESTINATIONS) {
+      const distance = Vector3.Distance(this.player.position, dest.position);
+      if (distance < dest.radius + 4 && distance < nearestDistance) {
         nearestDistance = distance;
-        nearbyDestination = destination;
+        nearby = dest;
       }
-      const mesh = this.destinationMeshes.get(destination.id);
-      if (mesh) mesh.rotation.y += delta * (0.08 + destination.radius * 0.01);
+      const view = this.planetViews.get(dest.id);
+      if (view) {
+        view.body.rotation.y += delta * (0.08 + dest.radius * 0.01);
+        if (view.clouds) view.clouds.rotation.y += delta * (0.11 + dest.radius * 0.01);
+      }
     }
-    this.nearbyDestination = nearbyDestination;
+    this.nearbyDestination = nearby;
 
-    const target = DESTINATIONS.find((destination) => destination.id === MISSION_TARGETS[this.missionIndex])!;
-    const targetDistance = Math.round(Vector3.Distance(this.player.position, target.position) * 10);
-    this.ui.status.textContent = `TARGET ${target.name} · ${targetDistance} AU`;
-    this.ui.compass.style.transform = `translateX(-50%) rotate(${Math.atan2(target.position.x - this.player.position.x, target.position.z - this.player.position.z)}rad)`;
-
-    if (this.nearbyDestination) {
-      const lockedEarth = this.nearbyDestination.id === "earth" && this.missionIndex < 3;
-      this.ui.prompt.textContent = lockedEarth ? "EARTH VECTOR LOCKED — COMPLETE ACTIVE MISSIONS" : `E / LAND ON ${this.nearbyDestination.name}`;
-      this.ui.prompt.classList.add("is-visible");
-      if (this.input.consume("interact") && !lockedEarth) this.land(this.nearbyDestination);
+    // Compass: toward the world the Vorthak are claiming, else the nearest free world.
+    const claim = this.conquest.activeClaim;
+    let target: Destination | null = claim ? DESTINATION_BY_ID[claim.world] : null;
+    if (!target) {
+      let best = Number.POSITIVE_INFINITY;
+      for (const dest of DESTINATIONS) {
+        if (this.conquest.owner[dest.id] === "player") continue;
+        const d = Vector3.Distance(this.player.position, dest.position);
+        if (d < best) {
+          best = d;
+          target = dest;
+        }
+      }
+    }
+    if (target) {
+      this.ui.compass.style.transform = `translateX(-50%) rotate(${Math.atan2(target.position.x - this.player.position.x, target.position.z - this.player.position.z)}rad)`;
+      const au = Math.round(Vector3.Distance(this.player.position, target.position) * 10);
+      this.ui.status.textContent = claim ? `VORTHAK CLAIMING ${target.name} · ${Math.round(claim.progress * 100)}% · ${au} AU` : `NEAREST FREE WORLD ${target.name} · ${au} AU`;
     } else {
-      this.ui.prompt.classList.remove("is-visible");
+      this.ui.status.textContent = "ALL WORLDS SECURED";
+    }
+
+    if (nearby) {
+      const owned = this.conquest.owner[nearby.id] === "player";
+      this.setPrompt(owned ? `${nearby.name.toUpperCase()} IS ALREADY OURS` : `E / LAND ON ${nearby.name.toUpperCase()} · ${nearby.missionTitle}`);
+      if (this.input.consume("interact") && !owned) this.beginDescent(nearby);
+    } else {
+      this.setPrompt(null);
       this.input.consume("interact");
     }
   }
 
-  private land(destination: Destination) {
-    const target = MISSION_TARGETS[this.missionIndex];
-    if (destination.id === target) {
-      if (destination.id === "aurelia") this.enterMode("repair", destination);
-      if (destination.id === "ax44") this.enterMode("cave", destination);
-      if (destination.id === "tght5") this.enterMode("battle", destination);
-      if (destination.id === "earth") this.enterMode("earth", destination);
+  // -------------------------------------------------------------------------
+  // CINEMATICS: descent
+  // -------------------------------------------------------------------------
+
+  private setFade(alpha: number, color = "#000") {
+    this.ui.fade.style.background = color;
+    this.ui.fade.style.opacity = String(clamp(alpha, 0, 1));
+  }
+
+  private beginDescent(dest: Destination) {
+    this.mode = "descent";
+    this.audio.setEngineActive(true);
+    this.resetRoot();
+    this.setCameraLimits(true);
+    this.seq = { kind: "descent", t: 0, dest, stage: "orbit", captionIndex: -1 };
+    this.buildOrbitWorld(dest);
+    this.ui.hud.classList.add("is-cinema");
+    this.lastLocation = `${dest.name} / ORBITAL DESCENT`;
+    this.setFade(1);
+    this.stepSequence(0);
+  }
+
+  private buildOrbitWorld(dest: Destination) {
+    // Airless moons get a more frontal sun so their cratered surface reads during the burn.
+    const sunDirection = dest.atmosphere ? new Vector3(0.4, -0.75, -0.5).normalize() : new Vector3(0.35, -0.7, -0.62).normalize();
+    this.setLighting({ sun: 4.4, ambient: 0.05, ambientColor: "#8fa8d0", env: 0.2, sunColor: "#fff1dc", sunDirection });
+    const sky = MeshBuilder.CreateSphere("orbit-sky", { diameter: 900, segments: 32, sideOrientation: Mesh.BACKSIDE }, this.scene);
+    sky.material = texturedSky(this.scene, "orbit-sky-mat", 0.3);
+    sky.infiniteDistance = true;
+    sky.parent = this.root;
+    noShadow(sky);
+    this.skyMeshes.push(sky);
+
+    const R = 260;
+    const maps = planetMaps(this.scene, dest.id, "high");
+    const planet = MeshBuilder.CreateSphere("descent-planet", { diameter: R * 2, segments: 128 }, this.scene);
+    planet.parent = this.root;
+    const mat = pbr(this.scene, "descent-planet-mat", Color3.White(), { roughness: dest.water ? 0.4 : 0.9 });
+    mat.albedoTexture = maps.albedo;
+    if (maps.emissive) {
+      mat.emissiveTexture = maps.emissive;
+      mat.emissiveColor = new Color3(1, 1, 1).scale(dest.id === "kyros" ? 1.4 : 0.9);
+    }
+    planet.material = mat;
+    // Tilt the planet so the orbit passes over its equator (oceans, cities) instead of the polar cap.
+    planet.rotation.set(Math.PI / 2 - 0.3, 0.6, 0);
+    let clouds: Mesh | null = null;
+    if (maps.clouds) {
+      clouds = MeshBuilder.CreateSphere("descent-clouds", { diameter: R * 2 * 1.007, segments: 96 }, this.scene);
+      clouds.parent = this.root;
+      const cm = pbr(this.scene, "descent-clouds-mat", Color3.White(), { roughness: 1 });
+      cm.albedoTexture = maps.clouds;
+      cm.useAlphaFromAlbedoTexture = true;
+      cm.transparencyMode = 2;
+      clouds.material = cm;
+      clouds.rotation.set(Math.PI / 2 - 0.3, 0.6, 0);
+      noShadow(clouds);
+    }
+    let atmosphere: Mesh | null = null;
+    if (dest.atmosphere) {
+      atmosphere = MeshBuilder.CreateSphere("descent-atmosphere", { diameter: R * 2 * 1.05, segments: 64 }, this.scene);
+      atmosphere.parent = this.root;
+      const t = ATMOSPHERE_TINT[dest.id];
+      atmosphere.material = atmosphereMaterial(this.scene, "descent-atmo", new Color3(t[0], t[1], t[2]), 0.9);
+      noShadow(atmosphere);
+    }
+    const ship = createShip(this.scene, this.root, { style: "kestrel" });
+    const rig = getRig(ship)!;
+    this.player = ship;
+    this.orbit = { planet, clouds, atmosphere, ship, rig, radius: R, dest };
+    this.finishWorld();
+  }
+
+  private orbitPose(t: number) {
+    const orbit = this.orbit!;
+    const R = orbit.radius;
+    const theta = (tt: number) => -0.1 + 0.034 * tt;
+    const height = (tt: number) => (tt < 3 ? 38 - 4 * (tt / 3) : 34 * (1 - Math.pow(Math.min(1, (tt - 3) / 5.2), 1.6)));
+    const at = (tt: number) => {
+      const r = R + height(tt);
+      const a = theta(tt);
+      return new Vector3(Math.sin(a) * r, Math.cos(a) * r, 0);
+    };
+    const P = at(t);
+    const dir = at(t + 0.05).subtract(P).normalize();
+    const U = P.normalizeToNew();
+    const T = new Vector3(Math.cos(theta(t)), -Math.sin(theta(t)), 0);
+    const N = new Vector3(0, 0, 1);
+
+    // Attitude: prograde, flip to retrograde for the burn, then flip back and pitch up for entry.
+    const airless = !orbit.dest.atmosphere;
+    let yaw = 0;
+    if (t > 1.0) yaw = Math.PI * smoother(norm(1.0, 2.0, t));
+    if (t > 3.6) yaw = Math.PI + Math.PI * smoother(norm(3.6, 4.8, t));
+    let forward = rotateAround(dir, U, yaw);
+    const pitch = (airless ? 0.12 : 0.52) * smoother(norm(4.2, 5.4, t));
+    if (pitch > 0) {
+      const right = Vector3.Cross(U, forward).normalize();
+      let candidate = rotateAround(forward, right, pitch);
+      if (Vector3.Dot(candidate, U) < Vector3.Dot(forward, U)) candidate = rotateAround(forward, right, -pitch);
+      forward = candidate;
+    }
+    const burn = t > 2.0 && t < 3.7 ? smooth(norm(2.0, 2.4, t)) * (1 - smooth(norm(3.4, 3.7, t))) : 0;
+    const heat = airless ? 0 : smooth(norm(4.7, 6.0, t)) * (1 - smooth(norm(7.4, 8.4, t)));
+    return { P, dir, U, T, N, forward, burn, heat, altitude: height(t) };
+  }
+
+  private stepDescentOrbit(delta: number) {
+    const seq = this.seq!;
+    const orbit = this.orbit!;
+    seq.t += delta;
+    const t = seq.t;
+    const pose = this.orbitPose(t);
+    const airless = !orbit.dest.atmosphere;
+    const ship = orbit.ship;
+    ship.position.copyFrom(pose.P);
+    ship.rotationQuaternion = lookQuaternion(pose.forward, pose.U);
+    orbit.rig.setThrottle(Math.max(pose.burn, airless && t > 4 ? smooth(norm(4, 4.6, t)) * 0.8 : 0));
+    orbit.rig.setPlasma(pose.heat);
+    orbit.rig.update(this.time);
+    if (orbit.clouds) orbit.clouds.rotation.z += delta * 0.01;
+
+    // Camera drifts from a side view to a trailing shot as heating builds.
+    const keys = [
+      [0, 4, 2.5, 13, 3],
+      [3, -3, 3.5, 12, 1],
+      [4.5, -9, 4.5, 11, 0],
+      [6, -14, 5, 8, 0],
+      [8.4, -18, 4, 4, 0],
+    ];
+    const [cx, cy, cz, lx] = sampleKeys(t, keys);
+    const shake = pose.heat * 0.16 + pose.burn * 0.05;
+    const jitter = new Vector3((Math.sin(this.time * 47) + Math.sin(this.time * 31)) * shake, Math.sin(this.time * 53) * shake, Math.cos(this.time * 41) * shake);
+    const camPos = pose.P.add(pose.T.scale(cx)).add(pose.U.scale(cy)).add(pose.N.scale(cz)).add(jitter);
+    this.aimCamera(camPos, pose.P.add(pose.T.scale(lx)));
+
+    // Overlays
+    this.ui.heat.style.opacity = String(pose.heat * 0.75);
+    this.audio.setRumble(clamp(pose.heat * 0.9 + pose.burn * 0.6 + 0.12, 0, 1));
+    const cutStart = airless ? 7.4 : 7.5;
+    const fadeIn = 1 - smooth(norm(0, 0.9, t));
+    const fadeOut = smooth(norm(cutStart, ORBIT_END - 0.1, t));
+    const flashColor = airless ? "#000" : orbit.dest.id === "kyros" ? "#ffd0a0" : "#eef6ff";
+    this.setFade(Math.max(fadeIn, fadeOut), fadeIn > fadeOut ? "#000" : flashColor);
+
+    const altKm = pose.altitude * 3.2;
+    const speed = 7.8 * (0.25 + 0.75 * Math.pow(pose.altitude / 38, 1.15));
+    this.ui.cineTelemetry.innerHTML = `<span>${orbit.dest.name.toUpperCase()}</span><b>ALT ${altKm.toFixed(0).padStart(3, "0")} KM</b><b>VEL ${speed.toFixed(1)} KM/S</b>${pose.heat > 0.1 ? `<b class="hot">HULL TEMP ${(1200 + pose.heat * 1500).toFixed(0)} °C</b>` : ""}`;
+    this.setCaption(airless ? "orbit-airless" : "orbit", t);
+
+    if (t >= ORBIT_END) this.cutToGround();
+  }
+
+  private setCaption(set: keyof typeof CAPTIONS, t: number) {
+    const list = CAPTIONS[set];
+    let index = -1;
+    for (let i = 0; i < list.length; i += 1) if (t >= list[i][0]) index = i;
+    if (this.seq && index !== this.seq.captionIndex) {
+      this.seq.captionIndex = index;
+      this.ui.cineCaption.textContent = index >= 0 ? list[index][1] : "";
+      this.ui.cineCaption.classList.remove("is-pop");
+      void this.ui.cineCaption.offsetWidth;
+      this.ui.cineCaption.classList.add("is-pop");
+    }
+  }
+
+  /** The cut from orbital view to the ground happens under a flash of cloud or a fade to black. */
+  private cutToGround() {
+    const seq = this.seq!;
+    const dest = seq.dest;
+    this.resetRoot();
+    this.setCameraLimits(true);
+    this.mode = "descent";
+    seq.stage = "ground";
+    seq.t = 0;
+    seq.captionIndex = -1;
+    this.buildSurface(dest, true);
+    this.ui.hud.classList.add("is-cinema");
+  }
+
+  private stepDescentGround(delta: number) {
+    const seq = this.seq!;
+    const s = this.surface!;
+    seq.t += delta;
+    const t = seq.t;
+    const { ship, rig, world, dust } = s;
+    const P = world.padCenter;
+    const clearance = rig.groundClearance;
+
+    // Glide in from the sky, flare, hover, settle.
+    const B1 = 5.6;
+    const A = P.add(new Vector3(-60, 72, -150));
+    const H = P.add(new Vector3(0, 15, 0));
+    const c1 = A.add(new Vector3(50, -6, 70));
+    const c2 = H.add(new Vector3(-6, 16, -46));
+    const bez = (u: number) => {
+      const k = 1 - u;
+      return A.scale(k * k * k).add(c1.scale(3 * k * k * u)).add(c2.scale(3 * k * u * u)).add(H.scale(u * u * u));
+    };
+    const ease = (x: number) => 1 - Math.pow(1 - clamp(x, 0, 1), 1.8);
+    const u = ease(t / B1);
+    let pos: Vector3;
+    let forward: Vector3;
+    if (t < B1) {
+      pos = bez(u);
+      forward = bez(Math.min(1, ease((t + 0.05) / B1))).subtract(pos);
+      if (forward.lengthSquared() < 1e-6) forward = new Vector3(0, 0, 1);
+      forward.normalize();
+      const flare = 0.5 * smooth(norm(3.6, B1, t));
+      const right = Vector3.Cross(Vector3.Up(), forward).normalize();
+      let rotated = rotateAround(forward, right, flare);
+      if (rotated.y < forward.y) rotated = rotateAround(forward, right, -flare);
+      forward = rotated;
     } else {
-      this.enterMode("explore", destination);
+      pos = H.clone();
+      forward = new Vector3(0, 0, 1);
+    }
+    const yaw = world.shipYaw;
+    const level = new Vector3(Math.sin(yaw), 0, Math.cos(yaw));
+    const glideQuat = lookQuaternion(forward, Vector3.Up());
+    const hoverQuat = lookQuaternion(level, Vector3.Up());
+    const blend = smoother(norm(B1 - 0.4, B1 + 1.4, t));
+    ship.rotationQuaternion = Quaternion.Slerp(glideQuat, hoverQuat, blend);
+
+    // Vertical settle
+    const D0 = 6.0;
+    const D1 = 9.4;
+    const settle = smoother(norm(D0, D1, t));
+    const height = lerp(H.y, P.y + clearance, settle);
+    if (t >= B1) pos = new Vector3(P.x + Math.sin(t * 1.7) * 0.3 * (1 - settle), height, P.z + Math.cos(t * 1.3) * 0.25 * (1 - settle));
+    else if (t >= D0) pos.y = height;
+    // Touchdown bounce
+    const bounce = t > D1 ? Math.exp(-(t - D1) * 5) * Math.sin((t - D1) * 14) * 0.07 : 0;
+    ship.position.copyFrom(pos);
+    ship.position.y += bounce;
+
+    // Systems
+    const throttle = t < 4.5 ? 0.3 : t < D1 - 0.8 ? 0.9 : t < D1 ? 0.5 : Math.max(0, 0.5 * (1 - (t - D1) / 1.0));
+    rig.setThrottle(throttle);
+    rig.setGear(norm(5.4, 7.0, t));
+    rig.setHatch(smooth(norm(10.4, 11.6, t)));
+    rig.update(this.time);
+    const above = ship.position.y - (P.y + clearance);
+    const dustRate = 260 * Math.pow(smooth(1 - above / 13), 1.4) * Math.min(1, throttle * 1.4);
+    dust.setRate(Math.max(0, dustRate));
+    dust.emitter.position.set(ship.position.x, P.y + 0.1, ship.position.z);
+
+    // Explorer walks out of the ramp
+    const hatchLocal = new Vector3(-2.6, 0, -0.4);
+    const hatchWorld = Vector3.TransformCoordinates(hatchLocal, Matrix.RotationY(yaw)).add(new Vector3(P.x, P.y, P.z));
+    const walk = smooth(norm(11.1, 12.6, t));
+    s.explorer.setEnabled(t > 11.0);
+    s.explorer.position = Vector3.Lerp(hatchWorld, world.spawn, walk);
+    s.explorer.rotation.y = Math.atan2(world.spawn.x - hatchWorld.x, world.spawn.z - hatchWorld.z);
+
+    // Camera
+    const G1 = P.add(new Vector3(22, 2.6, -34));
+    const G2 = P.add(new Vector3(-15, 3.4, -11));
+    const G3 = P.add(new Vector3(-13, 5.6, -17));
+    const lookAt = ship.position.add(new Vector3(0, 0.4, 0));
+    let camPos: Vector3;
+    if (t < 3) camPos = G1;
+    else if (t < 6.4) camPos = Vector3.Lerp(G1, G2, smooth(norm(3, 6.4, t)));
+    else camPos = Vector3.Lerp(G2, G3, smooth(norm(6.4, 9.6, t)));
+    const gameTarget = world.spawn.add(new Vector3(0, 0.7, 0));
+    const gamePos = gameTarget.add(new Vector3(0, 26 * Math.cos(world.cameraBeta), -26 * Math.sin(world.cameraBeta)));
+    const toGame = smooth(norm(11.6, 13.0, t));
+    const camFinal = Vector3.Lerp(camPos, gamePos, toGame);
+    const targetFinal = Vector3.Lerp(lookAt, gameTarget, toGame);
+    const rumble = clamp((throttle * 0.9) * (1 - toGame), 0, 1) * 0.05 * (above < 14 ? 1 : 0.2);
+    this.aimCamera(camFinal.add(new Vector3(Math.sin(this.time * 51) * rumble, Math.cos(this.time * 43) * rumble, 0)), targetFinal);
+
+    // Overlays
+    this.ui.heat.style.opacity = "0";
+    this.audio.setRumble(clamp(throttle * 0.8, 0, 1) * (1 - toGame * 0.8));
+    const fadeIn = 1 - smooth(norm(0, 0.9, t));
+    this.setFade(fadeIn, world.flashColor);
+    const velocity = this.lastShipPos ? ship.position.subtract(this.lastShipPos).length() / Math.max(delta, 0.016) : 0;
+    this.lastShipPos = ship.position.clone();
+    this.ui.cineTelemetry.innerHTML = `<span>${seq.dest.name.toUpperCase()}</span><b>ALT ${Math.max(0, above * 7).toFixed(0).padStart(3, "0")} M</b><b>VEL ${(velocity * 7).toFixed(0)} M/S</b>`;
+    this.setCaption("ground", t);
+
+    if (t >= GROUND_END) this.finishLanding();
+  }
+
+  private finishLanding() {
+    const s = this.surface!;
+    this.seq = null;
+    this.mode = "surface";
+    s.ship.rotationQuaternion = null;
+    s.ship.rotation.set(0, s.world.shipYaw, 0);
+    s.ship.position.set(s.world.padCenter.x, s.world.padCenter.y + s.rig.groundClearance, s.world.padCenter.z);
+    s.rig.setThrottle(0);
+    s.rig.setGear(1);
+    s.rig.setHatch(1);
+    s.dust.setRate(0);
+    s.explorer.setEnabled(true);
+    s.explorer.position.copyFrom(s.world.spawn);
+    this.setCameraLimits(false);
+    this.gameplayCamera(-Math.PI / 2, s.world.cameraBeta, 26);
+    this.camera.setTarget(s.world.spawn.add(new Vector3(0, 0.7, 0)));
+    this.ui.hud.classList.remove("is-cinema");
+    this.setFade(0);
+    this.audio.setRumble(0);
+    this.audio.setEngineActive(false);
+    this.lastLocation = `${s.dest.name} / ${s.dest.missionTitle}`;
+    this.flash(`SURFACE CONFIRMED: ${s.dest.name.toUpperCase()}`, 2.4);
+    this.say("MISSION", s.dest.missionBrief, 6);
+  }
+
+  // -------------------------------------------------------------------------
+  // TAKEOFF
+  // -------------------------------------------------------------------------
+
+  private beginTakeoff() {
+    const s = this.surface;
+    if (!s) return;
+    this.mode = "takeoff";
+    this.seq = { kind: "takeoff", t: 0, dest: s.dest, stage: "ground", captionIndex: -1 };
+    this.setCameraLimits(true);
+    this.ui.hud.classList.add("is-cinema");
+    this.setPrompt(null);
+    this.audio.setEngineActive(true);
+    this.lastShipPos = null;
+  }
+
+  private stepTakeoff(delta: number) {
+    const seq = this.seq!;
+    const s = this.surface!;
+    seq.t += delta;
+    const t = seq.t;
+    const { ship, rig, world, dust } = s;
+    const P = world.padCenter;
+    const clearance = rig.groundClearance;
+    const yaw = world.shipYaw;
+    const level = new Vector3(Math.sin(yaw), 0, Math.cos(yaw));
+
+    s.explorer.setEnabled(t < 0.5);
+    rig.setHatch(1 - smooth(norm(0.1, 0.9, t)));
+    const lift = Math.max(0, t - 1.5);
+    const y = P.y + clearance + 0.5 * 2.6 * lift * lift;
+    const forwardRun = Math.max(0, t - 3.6);
+    const run = 0.5 * 12 * forwardRun * forwardRun;
+    ship.position.set(P.x + level.x * run, y + run * 0.35, P.z + level.z * run);
+    const pitch = 0.95 * smoother(norm(3.4, 5.6, t));
+    const right = Vector3.Cross(Vector3.Up(), level).normalize();
+    let nose = rotateAround(level, right, pitch);
+    if (nose.y < level.y) nose = rotateAround(level, right, -pitch);
+    ship.rotationQuaternion = lookQuaternion(nose, Vector3.Up());
+    rig.setThrottle(smooth(norm(0.5, 1.4, t)));
+    rig.setGear(1 - norm(2.2, 3.4, t));
+    rig.update(this.time);
+    const above = ship.position.y - (P.y + clearance);
+    dust.setRate(300 * Math.pow(smooth(1 - above / 14), 1.3) * smooth(norm(0.7, 1.4, t)));
+    dust.emitter.position.set(P.x, P.y + 0.1, P.z);
+
+    const G2 = P.add(new Vector3(-15, 3.4, -11));
+    const camTarget = ship.position.add(new Vector3(0, 0.5, 0));
+    const camPos = t < 3.5 ? G2 : Vector3.Lerp(G2, G2.add(new Vector3(-6, 2, -8)), smooth(norm(3.5, 6, t)));
+    const rumble = smooth(norm(0.6, 1.6, t)) * (1 - smooth(norm(4, 6.5, t))) * 0.06;
+    this.aimCamera(camPos.add(new Vector3(Math.sin(this.time * 51) * rumble, Math.cos(this.time * 43) * rumble, 0)), camTarget);
+
+    this.audio.setRumble(clamp(smooth(norm(0.5, 1.6, t)) * (1 - smooth(norm(5, 7, t)) * 0.6), 0, 1));
+    const atmospheric = s.dest.atmosphere;
+    this.setFade(smooth(norm(5.8, 6.9, t)), atmospheric ? world.flashColor : "#000");
+    const velocity = this.lastShipPos ? ship.position.subtract(this.lastShipPos).length() / Math.max(delta, 0.016) : 0;
+    this.lastShipPos = ship.position.clone();
+    this.ui.cineTelemetry.innerHTML = `<span>${s.dest.name.toUpperCase()}</span><b>ALT ${Math.max(0, above * 7).toFixed(0).padStart(3, "0")} M</b><b>VEL ${(velocity * 7).toFixed(0)} M/S</b>`;
+    this.setCaption("takeoff", t);
+    if (t >= TAKEOFF_END) this.enterSpace(s.dest.id);
+  }
+
+  private stepSequence(delta: number) {
+    if (!this.seq) return;
+    if (this.seq.kind === "descent") {
+      if (this.seq.stage === "orbit") this.stepDescentOrbit(delta);
+      else this.stepDescentGround(delta);
+    } else {
+      this.stepTakeoff(delta);
+    }
+  }
+
+  private skipSequence() {
+    const seq = this.seq;
+    if (!seq || seq.t < 0.8) return;
+    if (seq.kind === "descent") {
+      if (seq.stage === "orbit") seq.t = Math.max(seq.t, ORBIT_END - 1.4);
+      else seq.t = Math.max(seq.t, GROUND_END - 0.01);
+    } else {
+      seq.t = Math.max(seq.t, TAKEOFF_END - 1.2);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // SURFACE
+  // -------------------------------------------------------------------------
+
+  private enterSurface(dest: Destination, cinematic: boolean) {
+    this.mode = cinematic ? "descent" : "surface";
+    this.resetRoot();
+    this.setCameraLimits(cinematic);
+    this.buildSurface(dest, cinematic);
+    if (!cinematic) this.finishLanding();
+  }
+
+  private buildSurface(dest: Destination, cinematic: boolean) {
+    const world = buildSurfaceWorld(
+      { scene: this.scene, root: this.root, rig: this.render, setLighting: (p) => this.setLighting(p) },
+      dest,
+    );
+    this.skyMeshes = world.skyMeshes;
+    this.obstacles = [...world.obstacles, { x: world.padCenter.x, z: world.padCenter.z, r: 3.6 }];
+    this.helmetLamp = false;
+
+    const explorer = createExplorer(this.scene, this.root);
+    explorer.position.copyFrom(world.spawn);
+    this.player = explorer;
+
+    const ship = createShip(this.scene, this.root, { style: "kestrel" });
+    const rig = getRig(ship)!;
+    ship.position.set(world.padCenter.x, world.padCenter.y + rig.groundClearance, world.padCenter.z);
+    ship.rotation.y = world.shipYaw;
+    rig.setGear(1);
+    const dustNode = new TransformNode("dust-emitter", this.scene);
+    dustNode.parent = this.root;
+    dustNode.position.set(world.padCenter.x, world.padCenter.y + 0.1, world.padCenter.z);
+    const dust = createDust(this.scene, dustNode, world.dustColor, world.airless);
+
+    this.surface = { dest, world, ship, rig, dust, explorer, done: false, flag: null, reinforce: 0, dialogueTimer: 0 };
+    this.setupMission(dest, world);
+    this.playerHealth = 100;
+    this.audio.setEngineActive(false);
+    this.ui.actionPrimary.textContent = dest.mission === "assault" || dest.mission === "swarm" ? "BOARD" : "ACT";
+    this.ui.actionSecondary.textContent = "SCAN";
+    this.finishWorld();
+    this.lastShipPos = null;
+    if (cinematic) {
+      explorer.setEnabled(false);
+      ship.setEnabled(true);
+    }
+  }
+
+  private spawnHostile(kind: Hostile["kind"], position: Vector3, index: number) {
+    let root: TransformNode;
+    let person: Person | undefined;
+    let health = 2;
+    let radius = 1.25;
+    let centerY = 0.8;
+    let speed = 1.2;
+    if (kind === "trooper") {
+      person = createTrooper(this.scene, this.root, index);
+      root = person.root;
+      health = 3;
+      radius = 0.95;
+      centerY = 1.3;
+      speed = 2.1;
+    } else {
+      root = createAlien(this.scene, this.root, index);
+    }
+    root.position.copyFrom(position);
+    const hostile: Hostile = { id: this.nextId++, kind, root, health, maxHealth: health, radius, centerY, phase: index * 0.9, fireCooldown: 1.5 + (index % 3) * 0.6, speed, person };
+    this.hostiles.push(hostile);
+    return hostile;
+  }
+
+  private setupMission(dest: Destination, world: SurfaceWorld) {
+    this.salvage = 0;
+    this.bracesBuilt = 0;
+    this.survivalTimer = 0;
+    const spots = world.missionSpots;
+    switch (dest.mission) {
+      case "salvage":
+        spots.forEach((spot, i) => this.collectibles.push(createDriveCell(this.scene, this.root, spot, i)));
+        break;
+      case "tribute":
+        spots.forEach((spot, i) => this.collectibles.push(createResonanceCore(this.scene, this.root, spot, i)));
+        break;
+      case "braces":
+        this.helmetLamp = true;
+        spots.forEach((spot, i) => {
+          const marker = new TransformNode(`brace-site-${i}`, this.scene);
+          marker.position = spot.clone();
+          marker.parent = this.root;
+          createBraceGhost(this.scene, marker, i, CYAN);
+          this.buildSites.push({ marker, position: spot.clone(), built: false });
+        });
+        break;
+      case "beacons":
+        spots.forEach((spot, i) => {
+          const marker = new TransformNode(`beacon-site-${i}`, this.scene);
+          marker.position = spot.clone();
+          marker.parent = this.root;
+          createBeaconGhost(this.scene, marker, i, CYAN);
+          this.buildSites.push({ marker, position: spot.clone(), built: false });
+        });
+        break;
+      case "swarm":
+        for (let i = 0; i < 6; i += 1) {
+          const angle = (i / 6) * Math.PI * 2 + 0.3;
+          this.spawnHostile("creature", new Vector3(Math.cos(angle) * (8 + (i % 2) * 2), 0, Math.sin(angle) * (8 + (i % 2) * 1.5) + 2), i);
+        }
+        break;
+      case "assault": {
+        const fort = world.fortress!;
+        fort.reactors.forEach((reactor, i) => {
+          const h: Hostile = { id: this.nextId++, kind: "reactor", root: reactor.root, health: reactor.health, maxHealth: reactor.maxHealth, radius: 2.4, centerY: 5.2, phase: 0, fireCooldown: 0, speed: 0, reactorIndex: i };
+          this.hostiles.push(h);
+        });
+        fort.turrets.forEach((turret, i) => {
+          const h: Hostile = { id: this.nextId++, kind: "turret", root: turret.root, health: turret.health, maxHealth: turret.health, radius: 1.3, centerY: 1.4, phase: 0, fireCooldown: turret.cooldown, speed: 0, turretIndex: i };
+          this.hostiles.push(h);
+        });
+        for (let i = 0; i < 3; i += 1) this.spawnHostile("trooper", fort.gates[i % fort.gates.length].add(new Vector3((i - 1) * 2, 0, 0)), i);
+        break;
+      }
+    }
+  }
+
+  private raiseFlag() {
+    const s = this.surface;
+    if (!s || s.flag) return;
+    s.flag = createFlag(this.scene, this.root, s.world.flagPoint, "player", 1.1);
+    this.render.registerShadows(s.flag.node.getChildMeshes(false) as Mesh[]);
+  }
+
+  private completeMission() {
+    const s = this.surface;
+    if (!s || s.done) return;
+    s.done = true;
+    this.conquest.conquerByPlayer(s.dest.id);
+    this.raiseFlag();
+    this.hull = 100;
+    this.audio.play("complete");
+    this.flash(`${s.dest.name.toUpperCase()} CONQUERED`, 2.8);
+    s.world.city?.celebrate();
+  }
+
+  private bolt(friendly: boolean, from: Vector3, direction: Vector3, speed: number, damage: number) {
+    const key = friendly ? "player" : "enemy";
+    if (!this.boltMats[key]) this.boltMats[key] = unlit(this.scene, `sbolt-${key}`, friendly ? new Color3(0.3, 2.4, 2.8) : new Color3(3, 0.45, 0.3));
+    const mesh = MeshBuilder.CreateSphere("pulse-bolt", { diameter: friendly ? 0.26 : 0.34, segments: 8 }, this.scene);
+    mesh.parent = this.root;
+    mesh.position = from.clone();
+    mesh.material = this.boltMats[key]!;
+    noShadow(mesh);
+    this.projectiles.push({ mesh, velocity: direction.scale(speed), life: friendly ? 1.5 : 3.2, friendly, damage });
+  }
+
+  private handleFire(delta: number) {
+    this.fireCooldown = Math.max(0, this.fireCooldown - delta);
+    const wants = this.input.consume("fire") || (this.demo && this.params.has("shoot") && this.time % 0.62 < delta);
+    if (!wants || this.fireCooldown > 0 || !this.player) return;
+    const targets = this.hostiles.filter((h) => this.hostileAlive(h));
+    if (targets.length === 0) return;
+    this.fireCooldown = 0.28;
+    this.audio.play("shot");
+    // Auto-aim picks the closest threat, but reactors in range take priority so the forge can always be attacked.
+    const score = (h: Hostile) => Vector3.Distance(h.root.position, this.player!.position) - (h.kind === "reactor" ? 9 : 0);
+    const nearest = [...targets].sort((a, b) => score(a) - score(b))[0];
+    const aim = nearest.root.position.add(new Vector3(0, nearest.centerY, 0)).subtract(this.player.position.add(new Vector3(0, 1.15, 0)));
+    const flat = new Vector3(aim.x, 0, aim.z);
+    this.player.rotation.y = Math.atan2(flat.x, flat.z);
+    aim.normalize();
+    this.bolt(true, this.player.position.add(new Vector3(0, 1.15, 0)).add(aim.scale(0.8)), aim, 20, 1);
+  }
+
+  private hostileAlive(h: Hostile) {
+    if (h.health <= 0) return false;
+    if (h.kind === "reactor") return !this.surface?.world.fortress?.reactors[h.reactorIndex!].destroyed;
+    if (h.kind === "turret") return !this.surface?.world.fortress?.turrets[h.turretIndex!].destroyed;
+    return true;
+  }
+
+  private killHostile(h: Hostile) {
+    h.health = 0;
+    const fort = this.surface?.world.fortress;
+    if (h.kind === "reactor" && fort) {
+      fort.destroyReactor(fort.reactors[h.reactorIndex!]);
+      this.audio.play("impact");
+      const left = fort.reactors.filter((r) => !r.destroyed).length;
+      this.flash(left > 0 ? `REACTOR DOWN · ${left} REMAINING` : "ALL REACTORS DESTROYED", 1.8);
+      if (left > 0) {
+        for (let i = 0; i < 2; i += 1) this.spawnHostile("trooper", fort.gates[(i + left) % fort.gates.length].clone(), this.nextId + i);
+      }
+    } else if (h.kind === "turret" && fort) {
+      fort.destroyTurret(fort.turrets[h.turretIndex!]);
+    } else if (h.kind === "trooper") {
+      explode(this.scene, h.root.position.add(new Vector3(0, 1.2, 0)), 0.8, new Color3(1, 0.4, 0.2));
+      h.root.dispose(false, true);
+      this.hostiles = this.hostiles.filter((x) => x !== h);
+    } else {
+      explode(this.scene, h.root.position.add(new Vector3(0, 0.8, 0)), 0.6, new Color3(0.2, 0.9, 1));
+      h.root.dispose(false, true);
+      this.hostiles = this.hostiles.filter((x) => x !== h);
+      this.flash("HOSTILE SIGNAL COLLAPSED", 0.9);
+    }
+  }
+
+  private updateProjectiles(delta: number) {
+    this.projectiles = this.projectiles.filter((p) => {
+      p.life -= delta;
+      p.mesh.position.addInPlace(p.velocity.scale(delta));
+      let alive = p.life > 0;
+      if (alive && p.friendly) {
+        const hit = this.hostiles.find((h) => this.hostileAlive(h) && Vector3.Distance(h.root.position.add(new Vector3(0, h.centerY, 0)), p.mesh.position) < h.radius);
+        if (hit) {
+          hit.health -= p.damage;
+          hit.fireCooldown = Math.max(hit.fireCooldown, 0.4);
+          this.audio.play("impact");
+          if (hit.kind === "reactor") {
+            const reactor = this.surface?.world.fortress?.reactors[hit.reactorIndex!];
+            if (reactor) reactor.health = hit.health;
+            explode(this.scene, p.mesh.position, 0.3, new Color3(1, 0.6, 0.2));
+          } else {
+            hit.root.scaling.setAll(hit.health > 0 && hit.kind === "creature" ? 0.82 : hit.root.scaling.x);
+          }
+          if (hit.health <= 0) this.killHostile(hit);
+          alive = false;
+        }
+      } else if (alive && !p.friendly && this.player && this.invulnerable <= 0) {
+        const c = this.player.position.add(new Vector3(0, 1.0, 0));
+        if (Vector3.Distance(c, p.mesh.position) < 0.95) {
+          this.damagePlayer(p.damage);
+          alive = false;
+        }
+      }
+      if (!alive) p.mesh.dispose(false, true);
+      return alive;
+    });
+  }
+
+  private damagePlayer(amount: number) {
+    if (this.invulnerable > 0) return;
+    this.playerHealth = Math.max(0, this.playerHealth - amount);
+    this.hurtFlash(clamp(0.25 + amount / 30, 0.25, 0.7));
+    this.audio.play("impact");
+    if (this.playerHealth <= 0 && this.player && this.surface) {
+      this.playerHealth = 100;
+      this.invulnerable = 2.5;
+      this.player.position.copyFrom(this.surface.world.spawn);
+      this.projectiles.filter((p) => !p.friendly).forEach((p) => p.mesh.dispose(false, true));
+      this.projectiles = this.projectiles.filter((p) => p.friendly);
+      this.flash("SUIT REBOOTED — HOLD THE LINE", 2.0);
+    }
+  }
+
+  private updateHostiles(delta: number, t: number) {
+    if (!this.player) return;
+    const target = this.player.position;
+    for (const h of this.hostiles) {
+      if (!this.hostileAlive(h)) continue;
+      if (h.kind === "creature") {
+        h.phase += delta;
+        h.root.position.y = Math.sin(h.phase * 3) * 0.08;
+        const dir = target.subtract(h.root.position);
+        dir.y = 0;
+        const d = dir.length();
+        if (d > 1.6) {
+          dir.normalize();
+          h.root.position.addInPlace(dir.scale(delta * (1.15 + (h.phase % 0.4))));
+          h.root.rotation.y = Math.atan2(dir.x, dir.z);
+        } else {
+          this.damagePlayer(delta * 9);
+        }
+      } else if (h.kind === "trooper") {
+        h.phase += delta;
+        const dir = target.subtract(h.root.position);
+        dir.y = 0;
+        const d = dir.length();
+        const facing = d > 0.01 ? dir.clone().normalize() : new Vector3(0, 0, 1);
+        let move = new Vector3(0, 0, 0);
+        if (d > 11) move = facing.scale(h.speed);
+        else if (d < 6) move = facing.scale(-h.speed * 0.8);
+        else move = new Vector3(facing.z, 0, -facing.x).scale(h.speed * 0.5 * (Math.sin(h.phase * 0.5) > 0 ? 1 : -1));
+        h.root.position.addInPlace(move.scale(delta));
+        h.root.rotation.y = Math.atan2(facing.x, facing.z);
+        h.person?.animate(t, Math.min(1, move.length() / h.speed));
+        h.fireCooldown -= delta;
+        if (h.fireCooldown <= 0 && d < 17) {
+          h.fireCooldown = 2.5 + Math.random();
+          const from = h.root.position.add(new Vector3(0, 1.2, 0)).add(facing.scale(1.1));
+          const aim = target.add(new Vector3(0, 1.0, 0)).subtract(from).normalize();
+          aim.x += (Math.random() - 0.5) * 0.12;
+          aim.z += (Math.random() - 0.5) * 0.12;
+          this.bolt(false, from, aim.normalize(), 9, 7);
+        }
+      } else if (h.kind === "turret") {
+        h.fireCooldown -= delta;
+        const d = Vector3.Distance(h.root.position, target);
+        if (h.fireCooldown <= 0 && d < 22) {
+          h.fireCooldown = 2.7;
+          const from = h.root.position.add(new Vector3(0, 1.6, 0));
+          const aim = target.add(new Vector3(0, 1.0, 0)).subtract(from).normalize();
+          this.bolt(false, from.add(aim.scale(1.4)), aim, 10, 8);
+        }
+      }
+      // Keep ground units out of buildings.
+      if (h.kind === "trooper" || h.kind === "creature") this.pushOut(h.root.position, 0.6);
+    }
+  }
+
+  private pushOut(position: Vector3, margin: number) {
+    for (const o of this.obstacles) {
+      const dx = position.x - o.x;
+      const dz = position.z - o.z;
+      const d = Math.hypot(dx, dz);
+      const min = o.r + margin;
+      if (d < min && d > 0.001) {
+        position.x = o.x + (dx / d) * min;
+        position.z = o.z + (dz / d) * min;
+      }
     }
   }
 
   private moveExplorer(delta: number) {
-    if (!this.player) return;
-    let axis = this.input.axis();
-    if (this.demo && this.mode === "battle") {
-      axis = { x: Math.sin(this.modeTime * 0.7) * 0.7, y: Math.cos(this.modeTime * 0.55) * 0.55 };
-    }
+    if (!this.player || !this.surface) return;
+    const axis = this.input.axis();
     const direction = new Vector3(axis.x, 0, axis.y);
     if (direction.lengthSquared() > 0.02) {
       direction.normalize();
@@ -1133,301 +1829,373 @@ class GameWorld {
       this.player.rotation.y = Math.atan2(direction.x, direction.z);
     }
     const radius = Math.hypot(this.player.position.x, this.player.position.z);
-    if (radius > 22) {
-      this.player.position.x *= 22 / radius;
-      this.player.position.z *= 22 / radius;
+    if (radius > WALK_RADIUS) {
+      this.player.position.x *= WALK_RADIUS / radius;
+      this.player.position.z *= WALK_RADIUS / radius;
     }
+    this.pushOut(this.player.position, 0.5);
   }
 
-  private updateRepair(delta: number) {
-    this.moveExplorer(delta);
-    if (!this.player) return;
-    let nearest: TransformNode | null = null;
+  private nearShip(range = 6) {
+    return !!this.player && !!this.surface && Vector3.Distance(this.player.position, this.surface.ship.position.multiplyByFloats(1, 0, 1)) < range;
+  }
+
+  private nearest<T extends { position: Vector3 }>(list: T[]) {
+    let best: T | null = null;
     let distance = Number.POSITIVE_INFINITY;
-    this.collectibles.forEach((cell) => {
-      cell.rotation.y += delta * 1.4;
-      const d = Vector3.Distance(this.player!.position, cell.position);
+    for (const item of list) {
+      const d = Vector3.Distance(this.player!.position, item.position);
       if (d < distance) {
         distance = d;
-        nearest = cell;
+        best = item;
       }
-    });
-    const shipDistance = this.damagedShip ? Vector3.Distance(this.player.position, this.damagedShip.position) : 99;
-    this.ui.status.textContent = `DRIVE CELLS ${this.salvage} / 3`;
+    }
+    return { best, distance };
+  }
 
-    if (nearest && distance < 2.1) {
-      this.ui.prompt.textContent = "E / RECOVER DRIVE CELL";
-      this.ui.prompt.classList.add("is-visible");
-      if (this.input.consume("interact")) {
-        const picked = nearest as TransformNode;
-        this.collectibles = this.collectibles.filter((cell) => cell !== picked);
-        picked.dispose(false, true);
+  private updateSurface(delta: number) {
+    const s = this.surface;
+    if (!s || !this.player) return;
+    this.invulnerable = Math.max(0, this.invulnerable - delta);
+    this.moveExplorer(delta);
+    s.world.update(delta, this.time, this.player.position);
+    s.rig.update(this.time);
+    s.flag?.update(this.time);
+    if (s.dialogueTimer > 0) {
+      s.dialogueTimer -= delta;
+      if (s.dialogueTimer <= 0) this.ui.dialogue.classList.remove("is-visible");
+    }
+    this.collectibles.forEach((c) => {
+      c.rotation.y += delta * 1.4;
+    });
+
+    let prompt: string | null = null;
+    const interact = this.input.consume("interact");
+    const scan = this.input.consume("pulse");
+    switch (s.dest.mission) {
+      case "salvage":
+        prompt = this.flowCollect("DRIVE CELLS", "E / RECOVER DRIVE CELL", interact);
+        break;
+      case "tribute":
+        prompt = this.flowTribute(interact);
+        break;
+      case "braces":
+        prompt = this.flowSites("UNDERCAVE BRACES", "E / DEPLOY UNDERCAVE BRACE", interact, delta, "brace");
+        break;
+      case "beacons":
+        prompt = this.flowSites("RELAY BEACONS", "E / PLANT RELAY BEACON", interact, delta, "beacon");
+        break;
+      case "swarm":
+        this.ui.status.textContent = s.done ? "BASIN SECURED" : `HOSTILES REMAINING ${this.hostiles.length} / 6`;
+        if (!s.done && this.hostiles.length === 0) this.completeMission();
+        prompt = s.done ? null : "SPACE / FIRE · KEEP MOVING";
+        break;
+      case "assault":
+        prompt = this.flowAssault(delta);
+        break;
+    }
+
+    // Combat runs once per frame for every mission that has hostiles or shots in the air.
+    if (this.hostiles.length > 0 || this.projectiles.length > 0) {
+      this.handleFire(delta);
+      this.updateHostiles(delta, this.time);
+      this.updateProjectiles(delta);
+    }
+
+    if (scan) {
+      if (this.survivalTimer > 0) {
+        this.hostiles.forEach((h) => {
+          if (h.kind !== "creature" && h.kind !== "trooper") return;
+          const away = h.root.position.subtract(this.player!.position);
+          away.y = 0;
+          h.root.position.addInPlace(away.normalize().scale(3.5));
+        });
+        this.flash("SHIELD PULSE");
+      } else {
+        this.flash(s.done ? "SCANNER: ROUTE SECURE" : `SCANNER: ${s.dest.note.toUpperCase()}`);
+      }
+    }
+
+    // Ship: lift off when the world is ours, or abort any time.
+    if (this.nearShip()) {
+      if (s.done) {
+        prompt = "E / BOARD KESTREL · LIFT OFF";
+        if (interact) {
+          this.beginTakeoff();
+          return;
+        }
+      } else if (!prompt || prompt.startsWith("SPACE")) {
+        prompt = "E / ABORT MISSION · RETURN TO ORBIT";
+        if (interact) {
+          this.beginTakeoff();
+          return;
+        }
+      }
+    }
+    this.setPrompt(prompt);
+  }
+
+  private flowCollect(label: string, pickPrompt: string, interact: boolean) {
+    const s = this.surface!;
+    const wrap = this.collectibles.map((node) => ({ node, position: node.position }));
+    const { best, distance } = this.nearest(wrap);
+    this.ui.status.textContent = `${label} ${this.salvage} / 3`;
+    if (best && distance < 2.1) {
+      if (interact) {
+        this.collectibles = this.collectibles.filter((c) => c !== best.node);
+        best.node.dispose(false, true);
         this.salvage += 1;
         this.audio.play("salvage");
         this.flash(`DRIVE CELL ${this.salvage} SECURED`);
       }
-    } else if (this.salvage === 3 && shipDistance < 3.8) {
-      this.ui.prompt.textContent = "E / REPAIR KESTREL DRIVE";
-      this.ui.prompt.classList.add("is-visible");
-      if (this.input.consume("interact")) {
-        this.hull = 100;
-        this.missionIndex = 1;
-        this.audio.play("complete");
-        this.flash("DRIVE RESTORED — NEXT VECTOR UPLOADED", 2.2);
-        this.enterMode("space");
-      }
-    } else {
-      this.ui.prompt.classList.remove("is-visible");
-      this.input.consume("interact");
+      return pickPrompt;
     }
-    if (this.input.consume("pulse")) this.flash(this.salvage < 3 ? "SCANNER: AMBER CELLS MARKED" : "SCANNER: RETURN TO SHIP");
+    if (this.salvage === 3 && !s.done && this.nearShip(6)) {
+      if (interact) {
+        this.completeMission();
+        this.flash("DRIVE RESTORED · AURELIA CLAIMED", 2.6);
+      }
+      return "E / INSTALL CELLS · RAISE THE STANDARD";
+    }
+    return null;
   }
 
-  private buildBrace(site: BuildSite) {
+  private flowTribute(interact: boolean) {
+    const s = this.surface!;
+    const city = s.world.city!;
+    const wrap = this.collectibles.map((node) => ({ node, position: node.position }));
+    const { best, distance } = this.nearest(wrap);
+    this.ui.status.textContent = `RESONANCE CORES ${this.salvage} / 3`;
+    if (best && distance < 2.3) {
+      if (interact) {
+        this.collectibles = this.collectibles.filter((c) => c !== best.node);
+        best.node.dispose(false, true);
+        this.salvage += 1;
+        this.audio.play("salvage");
+        this.flash(`RESONANCE CORE ${this.salvage} SECURED`);
+        if (this.salvage === 1) this.say("LUMEN ENVOY", "The cores sing when they are close to home. Gather all three, traveller, and bring them to me.", 6);
+      }
+      return "E / RECOVER RESONANCE CORE";
+    }
+    const envoyPos = city.envoy.root.position;
+    const dEnvoy = Vector3.Distance(this.player!.position, envoyPos);
+    if (dEnvoy < 4 && !s.done) {
+      if (this.salvage === 3) {
+        if (interact) {
+          this.say("LUMEN ENVOY", "The Lumen have waited long for visitors who bring song and not fire. Thalassa will stand with Open Skies.", 7);
+          this.completeMission();
+          this.flash("THE LUMEN ACCORD · THALASSA ALLIED", 3);
+        }
+        return "E / OFFER THE RESONANCE CORES";
+      }
+      if (interact) this.say("LUMEN ENVOY", `Three resonance cores lie along our shores. You carry ${this.salvage}. Bring the rest and we will talk.`, 5);
+      return "E / SPEAK WITH THE LUMEN ENVOY";
+    }
+    return null;
+  }
+
+  private flowSites(label: string, pickPrompt: string, interact: boolean, delta: number, kind: "brace" | "beacon") {
+    const s = this.surface!;
+    this.ui.status.textContent = this.survivalTimer > 0 ? `HOLD THE LINE ${Math.ceil(this.survivalTimer)}s` : `${label} ${this.bracesBuilt} / 3`;
+    if (this.survivalTimer <= 0 && !s.done) {
+      const open = this.buildSites.filter((site) => !site.built);
+      const { best, distance } = this.nearest(open);
+      if (best && distance < 2.4) {
+        if (interact) {
+          this.buildSite(best, kind);
+          this.bracesBuilt += 1;
+          this.flash(`${kind === "brace" ? "SHIELD BRACE" : "RELAY BEACON"} ${this.bracesBuilt} ONLINE`);
+          if (this.bracesBuilt === 3) this.startHold(kind);
+        }
+        return pickPrompt;
+      }
+      return null;
+    }
+    if (this.survivalTimer > 0) {
+      this.survivalTimer -= delta;
+      if (this.survivalTimer <= 0) this.completeMission();
+      return "SPACE / FIRE · HOLD THE LINE";
+    }
+    return null;
+  }
+
+  private buildSite(site: BuildSite, kind: "brace" | "beacon") {
     site.built = true;
     this.audio.play("build");
     site.marker.getChildMeshes().forEach((mesh) => mesh.dispose());
-    const braceMat = material(this.scene, "built-brace", Color3.FromHexString("#335d60"), CYAN.scale(0.28));
-    for (const side of [-1, 1]) {
-      const pillar = MeshBuilder.CreateBox("built-pillar", { width: 0.36, height: 2.7, depth: 0.44 }, this.scene);
-      pillar.position.set(side * 0.95, 1.35, 0);
-      pillar.rotation.z = side * -0.12;
-      pillar.parent = site.marker;
-      pillar.material = braceMat;
-    }
-    const crossbar = MeshBuilder.CreateBox("built-crossbar", { width: 2.2, height: 0.3, depth: 0.5 }, this.scene);
-    crossbar.position.y = 2.58;
-    crossbar.parent = site.marker;
-    crossbar.material = braceMat;
-    const shield = MeshBuilder.CreateCylinder("shield-field", { height: 0.04, diameter: 4.4, tessellation: 32 }, this.scene);
-    shield.position.y = 0.1;
-    shield.parent = site.marker;
-    shield.material = material(this.scene, "shield-field-mat", CYAN.scale(0.4), CYAN.scale(0.5), 0.22);
+    if (kind === "brace") createBuiltBrace(this.scene, site.marker, CYAN);
+    else createBuiltBeacon(this.scene, site.marker, CYAN);
+    this.render.registerShadows(site.marker.getChildMeshes(false) as Mesh[]);
   }
 
-  private updateCave(delta: number) {
-    this.moveExplorer(delta);
-    if (!this.player) return;
-    this.ui.status.textContent = this.survivalTimer > 0 ? `SHIELD HOLD ${Math.ceil(this.survivalTimer)}s` : `UNDERCAVE BRACES ${this.bracesBuilt} / 3`;
-
-    if (this.survivalTimer <= 0) {
-      let nearest: BuildSite | null = null;
-      let distance = Number.POSITIVE_INFINITY;
-      this.buildSites.filter((site) => !site.built).forEach((site) => {
-        const d = Vector3.Distance(this.player!.position, site.position);
-        if (d < distance) {
-          distance = d;
-          nearest = site;
-        }
-      });
-      if (nearest && distance < 2.3) {
-        this.ui.prompt.textContent = "E / DEPLOY UNDERCAVE BRACE";
-        this.ui.prompt.classList.add("is-visible");
-        if (this.input.consume("interact")) {
-          this.buildBrace(nearest);
-          this.bracesBuilt += 1;
-          this.flash(`SHIELD BRACE ${this.bracesBuilt} ONLINE`);
-          if (this.bracesBuilt === 3) {
-            this.survivalTimer = 14;
-            for (let i = 0; i < 4; i += 1) {
-              const alien = createAlien(this.scene, this.root, i + 20);
-              const angle = (i / 4) * Math.PI * 2;
-              alien.root.position.set(Math.cos(angle) * 18, 0, Math.sin(angle) * 18);
-              alien.health = 1;
-              this.enemies.push(alien);
-            }
-            this.flash("UNDERCAVE SEALED — HOLD THE SHIELD", 2.4);
-          }
-        }
-      } else {
-        this.ui.prompt.classList.remove("is-visible");
-        this.input.consume("interact");
+  private startHold(kind: "brace" | "beacon") {
+    const s = this.surface!;
+    if (kind === "brace") {
+      this.survivalTimer = 14;
+      for (let i = 0; i < 4; i += 1) {
+        const a = (i / 4) * Math.PI * 2;
+        const h = this.spawnHostile("creature", new Vector3(Math.cos(a) * 18, 0, Math.sin(a) * 18), i + 20);
+        h.health = 1;
       }
+      this.flash("UNDERCAVE SEALED — HOLD THE SHIELD", 2.4);
     } else {
-      this.ui.prompt.textContent = "SHIELD ACTIVE — SURVIVE THE ASSAULT";
-      this.ui.prompt.classList.add("is-visible");
-      this.survivalTimer -= delta;
-      this.updateEnemies(delta, false);
-      this.handleFire(delta);
-      if (this.input.consume("pulse")) {
-        this.enemies.forEach((enemy) => {
-          const away = enemy.root.position.subtract(this.player!.position).normalize();
-          enemy.root.position.addInPlace(away.scale(3.5));
-        });
-        this.flash("UNDERCAVE SHIELD PULSE");
+      this.survivalTimer = 18;
+      for (let i = 0; i < 5; i += 1) {
+        const a = (i / 5) * Math.PI * 2 + 0.5;
+        this.spawnHostile("trooper", new Vector3(Math.cos(a) * 19, 0, Math.sin(a) * 19), i + 30);
       }
-      if (this.survivalTimer <= 0) {
-        this.missionIndex = 2;
-        this.audio.play("complete");
-        this.flash("SHELTER STABLE — ROUTE TO 55TGHT5-B", 2.4);
-        this.enterMode("space");
+      this.flash("VORTHAK RAIDING PARTY LANDING — HOLD THE BEACONS", 2.8);
+      this.alert("VORTHAK DROP PODS ON NEREID", "warn", 6);
+    }
+    void s;
+  }
+
+  private flowAssault(delta: number) {
+    const s = this.surface!;
+    const fort = s.world.fortress!;
+    const reactorsLeft = fort.reactors.filter((r) => !r.destroyed).length;
+    this.ui.status.textContent = s.done ? "FORGE DESTROYED" : `REACTORS ${3 - reactorsLeft} / 3 DESTROYED`;
+    if (!s.done && reactorsLeft === 0) {
+      this.completeMission();
+      this.flash("THE FORGE IS BROKEN · KYROS CONQUERED", 3);
+    }
+    // Endless trickle of reinforcements until the forge falls
+    if (!s.done) {
+      s.reinforce -= delta;
+      const troopers = this.hostiles.filter((h) => h.kind === "trooper").length;
+      if (s.reinforce <= 0 && troopers < 4) {
+        s.reinforce = 12;
+        this.spawnHostile("trooper", fort.gates[Math.floor(Math.random() * fort.gates.length)].clone(), this.nextId);
       }
     }
+    return s.done ? null : "SPACE / FIRE · DESTROY THE REACTORS";
   }
 
-  private updateExplore(delta: number) {
-    this.moveExplorer(delta);
-    if (!this.player) return;
-    this.ui.status.textContent = "OPTIONAL SURVEY WORLD";
-    const shipDistance = Vector3.Distance(this.player.position, new Vector3(0, 0, 7));
-    if (shipDistance < 3.5) {
-      this.ui.prompt.textContent = "E / RETURN TO ORBIT";
-      this.ui.prompt.classList.add("is-visible");
-      if (this.input.consume("interact")) this.enterMode("space");
-    } else {
-      this.ui.prompt.classList.remove("is-visible");
-      this.input.consume("interact");
-    }
-    if (this.input.consume("pulse")) this.flash(`SURVEY LOGGED: ${this.landedOn?.note ?? "UNKNOWN SIGNAL"}`);
-  }
+  // -------------------------------------------------------------------------
+  // Conquest events and end screens
+  // -------------------------------------------------------------------------
 
-  private handleFire(delta: number) {
-    this.fireCooldown = Math.max(0, this.fireCooldown - delta);
-    const wantsFire = this.input.consume("fire") || (this.demo && this.modeTime % 0.62 < delta);
-    if (!wantsFire || this.fireCooldown > 0 || !this.player || this.enemies.length === 0) return;
-    this.fireCooldown = 0.28;
-    this.audio.play("shot");
-    const nearest = [...this.enemies].sort((a, b) => Vector3.DistanceSquared(a.root.position, this.player!.position) - Vector3.DistanceSquared(b.root.position, this.player!.position))[0];
-    const direction = nearest.root.position.subtract(this.player.position);
-    direction.y = 0;
-    direction.normalize();
-    this.player.rotation.y = Math.atan2(direction.x, direction.z);
-    const bolt = MeshBuilder.CreateSphere("pulse-bolt", { diameter: 0.24, segments: 6 }, this.scene);
-    bolt.position = this.player.position.add(new Vector3(0, 1.15, 0)).add(direction.scale(0.8));
-    bolt.parent = this.root;
-    bolt.material = material(this.scene, "pulse-bolt-mat", CYAN, CYAN);
-    this.projectiles.push({ mesh: bolt, velocity: direction.scale(18), life: 1.5 });
-  }
-
-  private updateProjectiles(delta: number) {
-    this.projectiles = this.projectiles.filter((projectile) => {
-      projectile.life -= delta;
-      projectile.mesh.position.addInPlace(projectile.velocity.scale(delta));
-      const hit = this.enemies.find((enemy) =>
-        Vector3.Distance(enemy.root.position.add(new Vector3(0, 0.8, 0)), projectile.mesh.position) < 1.25,
-      );
-      if (hit) {
-        hit.health -= 1;
-        this.audio.play("impact");
-        projectile.life = 0;
-        hit.root.scaling.setAll(hit.health > 0 ? 0.82 : 0.1);
-        if (hit.health <= 0) {
-          hit.root.dispose(false, true);
-          this.enemies = this.enemies.filter((enemy) => enemy !== hit);
-          this.flash("HOSTILE SIGNAL COLLAPSED", 0.9);
-        }
-      }
-      if (projectile.life <= 0) projectile.mesh.dispose();
-      return projectile.life > 0;
-    });
-  }
-
-  private updateEnemies(delta: number, damagePlayer: boolean) {
-    if (!this.player) return;
-    this.enemies.forEach((enemy) => {
-      enemy.phase += delta;
-      enemy.root.position.y = Math.sin(enemy.phase * 3) * 0.08;
-      const direction = this.player!.position.subtract(enemy.root.position);
-      direction.y = 0;
-      const distance = direction.length();
-      if (distance > 1.6) {
-        direction.normalize();
-        enemy.root.position.addInPlace(direction.scale(delta * (1.15 + enemy.phase % 0.4)));
-        enemy.root.rotation.y = Math.atan2(direction.x, direction.z);
-      } else if (damagePlayer) {
-        this.playerHealth = Math.max(0, this.playerHealth - delta * 9);
-        if (this.playerHealth <= 0) {
-          this.playerHealth = 100;
-          this.player!.position.set(0, 0, -6);
-          this.flash("SUIT REBOOTED — HOLD THE LINE", 2.0);
-        }
-      }
-    });
-  }
-
-  private updateBattle(delta: number) {
-    this.moveExplorer(delta);
-    this.updateEnemies(delta, true);
-    this.handleFire(delta);
-    this.updateProjectiles(delta);
-    this.ui.status.textContent = `HOSTILES REMAINING ${this.enemies.length} / 6`;
-    this.ui.prompt.textContent = this.enemies.length > 0 ? "SPACE / FIRE · KEEP MOVING" : "E / BOARD SHIP FOR EARTH";
-    this.ui.prompt.classList.add("is-visible");
-
-    if (this.enemies.length === 0 && this.player && this.damagedShip && Vector3.Distance(this.player.position, this.damagedShip.position) < 4.1) {
-      if (this.input.consume("interact")) {
-        this.missionIndex = 3;
-        this.audio.play("complete");
-        this.flash("ROUTE SECURE — EARTH VECTOR RESTORED", 2.5);
-        this.enterMode("space");
-      }
-    } else {
-      this.input.consume("interact");
-    }
-    if (this.input.consume("pulse")) {
-      this.enemies.forEach((enemy) => {
-        const away = enemy.root.position.subtract(this.player!.position).normalize();
-        enemy.root.position.addInPlace(away.scale(2.8));
-      });
-      this.flash("KINETIC PULSE RELEASED");
-    }
-  }
-
-  private updateEarth(delta: number) {
-    if (!this.player) return;
-    const axis = this.input.axis();
-    this.player.position.x += axis.x * delta * 6.5;
-    this.player.position.z += axis.y * delta * 5.5;
-    this.player.position.x = clamp(this.player.position.x, -18, 18);
-    this.player.position.z = clamp(this.player.position.z, -19, 20);
-    const braking = this.input.consume("pulse") || this.input.isHeld("boost");
-    this.player.position.y -= delta * (braking ? 0.75 : 1.35);
-    this.player.rotation.z = -axis.x * 0.14;
-    this.player.rotation.x = axis.y * 0.08;
-    const altitude = Math.max(0, this.player.position.y - 0.55);
-    const aligned = Math.abs(this.player.position.x) < 3.6 && Math.abs(this.player.position.z) < 15;
-    this.ui.status.textContent = `ALT ${altitude.toFixed(1)} km · ${aligned ? "PAD ALIGNED" : "CORRECT VECTOR"}`;
-    this.ui.prompt.textContent = aligned ? "DESCEND ON CYAN LANDING RING" : "ALIGN WITH RUNWAY LIGHTS";
-    this.ui.prompt.classList.add("is-visible");
-    if (this.input.consume("interact")) {
-      this.player.position.y = Math.max(0.6, this.player.position.y - 1.2);
-    }
-    if (this.player.position.y <= 0.72) {
-      if (aligned) {
-        this.player.position.y = 0.62;
-        this.enterMode("complete");
-      } else {
-        this.player.position.set(0, 10, 16);
-        this.hull = Math.max(35, this.hull - 18);
-        this.flash("MISSED APPROACH — AUTOPILOT RECOVERY", 2.4);
+  private handleConquestEvents(inSpace: boolean) {
+    for (const event of this.conquest.drainEvents() as SimEvent[]) {
+      switch (event.type) {
+        case "claimed":
+          this.alert(`VORTHAK CLAIMED ${DESTINATION_BY_ID[event.world].name.toUpperCase()}`, "warn", 7);
+          this.audio.play("impact");
+          break;
+        case "claim-started":
+          this.alert(`VORTHAK SHIPS CLAIMING ${DESTINATION_BY_ID[event.world].name.toUpperCase()}`, "warn", 5);
+          break;
+        case "contested":
+          this.alert(`CLAIM ON ${DESTINATION_BY_ID[event.world].name.toUpperCase()} CONTESTED`, "good", 4);
+          break;
+        case "liberated":
+          this.alert(`${DESTINATION_BY_ID[event.world].name.toUpperCase()} FREED FROM THE VORTHAK`, "good", 6);
+          break;
+        case "conquered":
+          this.alert(`${DESTINATION_BY_ID[event.world].name.toUpperCase()} CONQUERED · ${this.conquest.count("player")} OF ${WIN_WORLDS}`, "good", 7);
+          break;
+        case "raider-launched":
+          this.alert("SHIPYARD LAUNCHED A RAIDER", "warn", 5);
+          break;
+        case "flagship-launched":
+          this.alert("VORTHAK FLAGSHIP UNDER WAY", "warn", 5);
+          break;
+        case "ship-destroyed":
+          if (inSpace) explode(this.scene, new Vector3(event.x, 0.7, event.z), 1.6, new Color3(1, 0.5, 0.2));
+          this.alert(event.kind === "flagship" ? "VORTHAK FLAGSHIP DESTROYED" : "VORTHAK RAIDER DESTROYED", "good", 5);
+          break;
+        case "fire":
+          if (inSpace && this.player) this.spaceBolt(new Vector3(event.fromX + event.dirX * 1.2, 0.7, event.fromZ + event.dirZ * 1.2), new Vector3(event.dirX, 0, event.dirZ), false);
+          break;
+        case "victory":
+          this.endTimer = event.winner === "player" ? 3.2 : 1.5;
+          break;
       }
     }
   }
+
+  private showEnd() {
+    const won = this.conquest.winner === "player";
+    this.mode = "ended";
+    this.seq = null;
+    this.audio.setRumble(0);
+    this.audio.setEngineActive(false);
+    this.ui.hud.classList.add("is-hidden");
+    this.ui.completion.classList.remove("is-hidden");
+    this.ui.completion.dataset.result = won ? "win" : "loss";
+    this.ui.endKicker.textContent = won ? "CONQUEST COMPLETE" : "SYSTEM LOST";
+    this.ui.endTitle.innerHTML = won ? "DOMINION<br/><em>ESTABLISHED</em>" : "VORTHAK<br/><em>SUPREMACY</em>";
+    const mine = DESTINATIONS.filter((d) => this.conquest.owner[d.id] === "player").map((d) => d.name);
+    const theirs = DESTINATIONS.filter((d) => this.conquest.owner[d.id] === "rival").map((d) => d.name);
+    this.ui.endStamp.innerHTML = `<b>${won ? mine.join(" · ") : theirs.join(" · ")}</b><span>${won ? "OPEN SKIES" : "VORTHAK"} · ${won ? mine.length : theirs.length} OF 6 WORLDS</span>`;
+    this.ui.endCopy.textContent = won
+      ? "Four worlds fly the Open Skies standard. The Lumen sing your name and the Vorthak forge has gone cold. The Wanderlight system is yours."
+      : "The Vorthak fleet now holds four worlds and the lanes between them. Open Skies is driven from the system. Raise another fleet and try again.";
+  }
+
+  // -------------------------------------------------------------------------
+  // Frame update
+  // -------------------------------------------------------------------------
 
   update(delta: number) {
-    this.modeTime += delta;
+    const dt = this.frozen ? 0 : delta;
+    this.time += dt;
     if (this.messageTime > 0) {
-      this.messageTime -= delta;
+      this.messageTime -= dt;
       if (this.messageTime <= 0) this.ui.message.classList.remove("is-visible");
     }
+    if (this.alertTime > 0) {
+      this.alertTime -= dt;
+      if (this.alertTime <= 0) this.ui.alert.classList.remove("is-visible");
+    }
+    const hurt = parseFloat(this.ui.hurt.style.opacity || "0");
+    if (hurt > 0) this.ui.hurt.style.opacity = String(Math.max(0, hurt - dt * 1.6));
+
     if (this.mode === "menu") {
-      if (this.player) this.player.rotation.y += delta * 0.16;
+      if (this.player) {
+        this.player.rotation.y += dt * 0.16;
+        getRig(this.player)?.update(this.time);
+      }
       return;
     }
-    if (this.mode === "space") this.updateSpace(delta);
-    if (this.mode === "repair") this.updateRepair(delta);
-    if (this.mode === "explore") this.updateExplore(delta);
-    if (this.mode === "cave") this.updateCave(delta);
-    if (this.mode === "battle") this.updateBattle(delta);
-    if (this.mode === "earth") this.updateEarth(delta);
+    if (this.mode === "ended") return;
 
-    if (this.player && this.mode !== "earth") {
-      const target = this.player.position.add(new Vector3(0, this.mode === "space" ? 0 : 0.7, 0));
-      this.camera.target = Vector3.Lerp(this.camera.target, target, clamp(delta * 3.8, 0, 1));
-    } else if (this.player && this.mode === "earth") {
-      this.camera.target = Vector3.Lerp(this.camera.target, new Vector3(this.player.position.x * 0.35, 0, this.player.position.z * 0.45), clamp(delta * 2, 0, 1));
+    // The Vorthak keep scheming whatever the player is doing.
+    const inSpace = this.mode === "space";
+    this.conquest.update(dt, inSpace && this.player ? { x: this.player.position.x, z: this.player.position.z } : null);
+    this.handleConquestEvents(inSpace);
+    if (this.conquest.winner) {
+      this.endTimer -= dt;
+      if (this.endTimer <= 0) {
+        this.showEnd();
+        return;
+      }
     }
-    this.updateMissionUi();
+
+    if (this.seq) {
+      if (this.input.consume("interact") || this.input.consume("fire")) this.skipSequence();
+      this.input.consume("pulse");
+      this.stepSequence(dt);
+      return;
+    }
+    if (this.mode === "space") this.updateSpace(dt);
+    if (this.mode === "surface") this.updateSurface(dt);
+    this.updateHud();
+
+    if (this.player && this.mode === "space") {
+      const target = this.player.position.add(new Vector3(0, 0, 0));
+      this.camera.target = Vector3.Lerp(this.camera.target, target, clamp(dt * 3.8, 0, 1));
+    } else if (this.player && this.mode === "surface") {
+      const target = this.player.position.add(new Vector3(0, 0.7, 0));
+      this.camera.target = Vector3.Lerp(this.camera.target, target, clamp(dt * 3.8, 0, 1));
+    }
+    if (this.helmetLamp && this.player && this.surface && !this.scene.getLightByName("helmet-lamp")) {
+      const lamp = new PointLight("helmet-lamp", new Vector3(0, 2.4, 0.4), this.scene);
+      lamp.diffuse = Color3.FromHexString("#fff3df");
+      lamp.intensity = 70;
+      lamp.range = 22;
+      lamp.parent = this.player;
+    }
   }
 
   dispose() {
@@ -1435,6 +2203,7 @@ class GameWorld {
     this.audio.dispose();
     this.uiRemovers.splice(0).forEach((remove) => remove());
     this.ui.root.remove();
+    disposeAllSystems();
     this.root.dispose(false, true);
   }
 }
@@ -1446,7 +2215,7 @@ export async function createGameScene(engine: Engine, canvas: HTMLCanvasElement)
 
   const camera = new ArcRotateCamera("flight-camera", -Math.PI / 2, 1.05, 28, Vector3.Zero(), scene);
   camera.minZ = 0.1;
-  camera.maxZ = 1200;
+  camera.maxZ = 2400;
   camera.fov = 0.7;
   camera.lowerRadiusLimit = 10;
   camera.upperRadiusLimit = 40;
@@ -1469,6 +2238,7 @@ export async function createGameScene(engine: Engine, canvas: HTMLCanvasElement)
     const delta = Math.min(0.05, engine.getDeltaTime() / 1000);
     world.update(delta);
   });
+  (window as unknown as { __openSkies?: unknown }).__openSkies = { world };
 
   return {
     scene,
@@ -1478,3 +2248,8 @@ export async function createGameScene(engine: Engine, canvas: HTMLCanvasElement)
     },
   };
 }
+
+void AMBER;
+void CORAL;
+void FACTIONS;
+void material;

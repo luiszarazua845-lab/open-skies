@@ -18,6 +18,10 @@ export class AudioManager {
   private enabled = true;
   private engineActive = false;
   private disposed = false;
+  private audioContext: AudioContext | null = null;
+  private rumbleGain: GainNode | null = null;
+  private rumbleFilter: BiquadFilterNode | null = null;
+  private rumbleLevel = 0;
   private hidden = typeof document !== "undefined" && document.hidden;
   private onVisibility = () => {
     // Native apps must go quiet when backgrounded (App Store / Play review expectation).
@@ -50,7 +54,57 @@ export class AudioManager {
   unlock() {
     if (this.disposed) return;
     this.unlocked = true;
+    this.ensureRumble();
+    void this.audioContext?.resume();
     this.sync();
+  }
+
+  /** Low engine and re-entry roar built from filtered noise; level runs 0..1. */
+  setRumble(level: number) {
+    this.rumbleLevel = Math.max(0, Math.min(1, level));
+    this.engine.volume = 0.045 + this.rumbleLevel * 0.3;
+    this.applyRumble();
+  }
+
+  private ensureRumble() {
+    if (this.audioContext || typeof AudioContext === "undefined") return;
+    try {
+      const ctx = new AudioContext();
+      const length = ctx.sampleRate * 2;
+      const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      let last = 0;
+      for (let i = 0; i < length; i += 1) {
+        // Brown noise: integrated white noise sounds like a deep rocket roar.
+        last = (last + (Math.random() * 2 - 1) * 0.04) / 1.02;
+        data[i] = last * 3.2;
+      }
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.loop = true;
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.value = 200;
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+      source.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      source.start();
+      this.audioContext = ctx;
+      this.rumbleGain = gain;
+      this.rumbleFilter = filter;
+    } catch {
+      // Web Audio can be unavailable; the recorded engine loop still plays.
+    }
+  }
+
+  private applyRumble() {
+    if (!this.audioContext || !this.rumbleGain || !this.rumbleFilter) return;
+    const on = this.enabled && this.unlocked && !this.disposed && !this.hidden;
+    const now = this.audioContext.currentTime;
+    this.rumbleGain.gain.setTargetAtTime(on ? this.rumbleLevel * 0.55 : 0, now, 0.12);
+    this.rumbleFilter.frequency.setTargetAtTime(160 + this.rumbleLevel * 1500, now, 0.2);
   }
 
   toggle() {
@@ -78,6 +132,7 @@ export class AudioManager {
   }
 
   private sync() {
+    this.applyRumble();
     if (!this.enabled || !this.unlocked || this.disposed || this.hidden) {
       this.music.pause();
       this.engine.pause();
@@ -113,5 +168,7 @@ export class AudioManager {
       audio.load();
     }
     this.active.clear();
+    void this.audioContext?.close();
+    this.audioContext = null;
   }
 }
