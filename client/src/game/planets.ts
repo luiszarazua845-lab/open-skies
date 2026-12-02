@@ -31,9 +31,7 @@ function surface(id: DestinationId, x: number, y: number, z: number, out: Px) {
       const continent = fbm(x * 1.7 + 7, z * 1.7 + y * 1.3 + 3, 6, 11);
       const detail = fbm(x * 6 + 2, z * 6 + y * 5, 4, 5);
       const land = continent + (detail - 0.5) * 0.1 > 0.55;
-      if (lat > 0.9 - detail * 0.08) {
-        out.r = 236; out.g = 241; out.b = 246;
-      } else if (land) {
+      if (land) {
         const dry = smoothstep(0.1, 0.4, 1 - Math.abs(lat - 0.4) * 3) * fbm(x * 3, z * 3 + 9, 3, 2);
         const t = Math.min(1, dry * 1.8);
         out.r = mix(52 + detail * 40, 176 + detail * 40, t);
@@ -52,6 +50,11 @@ function surface(id: DestinationId, x: number, y: number, z: number, out: Px) {
         out.g = 36 + (1 - depth) * 58;
         out.b = 86 + (1 - depth) * 70;
       }
+      // Small polar cap that thins into broken sea ice instead of ending at a hard line.
+      const ice = smoothstep(0.955, 0.99, lat + (detail - 0.5) * 0.05) * (0.75 + detail * 0.25);
+      out.r = mix(out.r, 232, ice);
+      out.g = mix(out.g, 238, ice);
+      out.b = mix(out.b, 244, ice);
       out.cloud = smoothstep(0.52, 0.76, fbm(x * 3 + 40, z * 3 + y * 4, 6, 23)) * 0.95;
       return;
     }
@@ -150,21 +153,23 @@ export function planetMaps(scene: Scene, id: DestinationId, detail: "low" | "hig
   if (hit && hit.albedo.getScene() === scene) return hit;
   const w = detail === "high" ? (IS_MOBILE ? 512 : 1024) : IS_MOBILE ? 256 : 512;
   const h = w / 2;
-  const albedo = new DynamicTexture(`planet-${key}`, { width: w, height: h }, scene, true);
+  // Mipmaps are off on purpose: at a UV sphere's poles the texture derivatives explode, the GPU would
+  // pick the smallest mip, and a flat grey cap with no clouds would appear.
+  const albedo = new DynamicTexture(`planet-${key}`, { width: w, height: h }, scene, false);
   const actx = albedo.getContext() as unknown as CanvasRenderingContext2D;
   const aImg = actx.createImageData(w, h);
   let emissive: DynamicTexture | null = null;
   let eImg: ImageData | null = null;
   const hasGlow = id === "thalassa" || id === "kyros" || id === "ax44";
   if (hasGlow) {
-    emissive = new DynamicTexture(`planet-glow-${key}`, { width: w, height: h }, scene, true);
+    emissive = new DynamicTexture(`planet-glow-${key}`, { width: w, height: h }, scene, false);
     eImg = (emissive.getContext() as unknown as CanvasRenderingContext2D).createImageData(w, h);
   }
   const hasClouds = id !== "aurelia";
   let clouds: DynamicTexture | null = null;
   let cImg: ImageData | null = null;
   if (hasClouds) {
-    clouds = new DynamicTexture(`planet-clouds-${key}`, { width: w, height: h }, scene, true);
+    clouds = new DynamicTexture(`planet-clouds-${key}`, { width: w, height: h }, scene, false);
     cImg = (clouds.getContext() as unknown as CanvasRenderingContext2D).createImageData(w, h);
   }
   const px: Px = { r: 0, g: 0, b: 0, er: 0, eg: 0, eb: 0, cloud: 0 };

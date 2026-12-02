@@ -12,7 +12,7 @@ import { MeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { Scene } from "@babylonjs/core/scene";
 import {
-  AMBER, CORAL, CYAN, createAlien, createBeaconGhost, createBraceGhost, createBuiltBeacon, createBuiltBrace, createDriveCell, createExplorer,
+  AMBER, CORAL, CYAN, animateExplorer, createAlien, createBeaconGhost, createBraceGhost, createBuiltBeacon, createBuiltBrace, createDriveCell, createExplorer,
   createResonanceCore, material,
 } from "./actors";
 import { AudioManager } from "./AudioManager";
@@ -23,6 +23,7 @@ import { assets } from "./assets";
 import { DESTINATIONS, DESTINATION_BY_ID, FACTIONS, WIN_WORLDS, type Destination, type DestinationId } from "./gameData";
 import { InputManager } from "./InputManager";
 import { planetMaps } from "./planets";
+import { planetHaloMaterial, planetSurfaceMaterial, type PlanetSurface } from "./planetShader";
 import { atmosphereMaterial, createRenderRig, nebulaTexture, noShadow, pbr, unlit, type RenderRig } from "./realism";
 import { createShip, getRig, type ShipRig } from "./ship";
 import { buildSurfaceWorld, type LightPreset, type SurfaceWorld } from "./worlds";
@@ -126,7 +127,8 @@ type SurfaceState = {
 
 type PlanetView = {
   body: Mesh;
-  clouds: Mesh | null;
+  surface: PlanetSurface;
+  cloudDrift: number;
   ring: Mesh;
   beads: Mesh[];
 };
@@ -375,6 +377,10 @@ class GameWorld {
   private seq: Sequence | null = null;
   private orbit: { planet: Mesh; clouds: Mesh | null; atmosphere: Mesh | null; ship: TransformNode; rig: ShipRig; radius: number; dest: Destination } | null = null;
   private lastShipPos: Vector3 | null = null;
+  private orbitSurface: PlanetSurface | null = null;
+  private orbitCloudDrift = 0;
+  private walkPhase = 0;
+  private walkBlend = 0;
 
   constructor(scene: Scene, canvas: HTMLCanvasElement, camera: ArcRotateCamera, render: RenderRig, ambient: HemisphericLight) {
     this.scene = scene;
@@ -531,6 +537,7 @@ class GameWorld {
     this.scene.clearColor = new Color4(0, 0, 0, 1);
     this.scene.fogMode = Scene.FOGMODE_NONE;
     this.audio.setRumble(0);
+    this.render.setFocus(null);
   }
 
   private setLighting(preset: LightPreset) {
@@ -774,31 +781,26 @@ class GameWorld {
       const body = MeshBuilder.CreateSphere(`body-${dest.id}`, { diameter: dest.radius * 2, segments: 64 }, this.scene);
       body.position = dest.position.clone();
       body.parent = this.root;
-      const mat = pbr(this.scene, `planet-${dest.id}`, Color3.White(), { roughness: dest.water ? 0.4 : 0.9 });
-      mat.albedoTexture = maps.albedo;
-      if (maps.emissive) {
-        mat.emissiveTexture = maps.emissive;
-        mat.emissiveColor = new Color3(1, 1, 1).scale(dest.id === "kyros" ? 1.5 : 0.9);
-      }
-      body.material = mat;
-      let clouds: Mesh | null = null;
-      if (maps.clouds) {
-        clouds = MeshBuilder.CreateSphere(`clouds-${dest.id}`, { diameter: dest.radius * 2.04, segments: 48 }, this.scene);
-        clouds.parent = this.root;
-        clouds.position = dest.position.clone();
-        const cm = pbr(this.scene, `clouds-${dest.id}`, Color3.White(), { roughness: 1 });
-        cm.albedoTexture = maps.clouds;
-        cm.useAlphaFromAlbedoTexture = true;
-        cm.transparencyMode = 2;
-        clouds.material = cm;
-        noShadow(clouds);
-      }
+      const tint = ATMOSPHERE_TINT[dest.id];
+      const atmoColor = new Color3(tint[0], tint[1], tint[2]);
+      const starLight = { kind: "point" as const, position: Vector3.Zero() };
+      const surface = planetSurfaceMaterial(this.scene, body, `planet-${dest.id}`, {
+        albedo: maps.albedo,
+        emissive: maps.emissive,
+        clouds: maps.clouds,
+        emissiveNightOnly: dest.id === "thalassa",
+        emissiveStrength: dest.id === "kyros" ? 1.8 : dest.id === "thalassa" ? 1.6 : 1.0,
+        water: dest.water,
+        atmosphere: atmoColor,
+        atmosphereStrength: dest.atmosphere ? (dest.type === "MOON" ? 0.35 : 0.6) : 0,
+        sunColor: new Color3(1.75, 1.55, 1.3),
+        light: starLight,
+      });
       if (dest.atmosphere) {
-        const air = MeshBuilder.CreateSphere(`atmosphere-${dest.id}`, { diameter: dest.radius * 2.16, segments: 48 }, this.scene);
+        const air = MeshBuilder.CreateSphere(`atmosphere-${dest.id}`, { diameter: dest.radius * 2.14, segments: 48 }, this.scene);
         air.position = dest.position.clone();
         air.parent = this.root;
-        const t = ATMOSPHERE_TINT[dest.id];
-        air.material = atmosphereMaterial(this.scene, `atmo-${dest.id}`, new Color3(t[0], t[1], t[2]), dest.type === "MOON" ? 0.4 : 0.6);
+        planetHaloMaterial(this.scene, air, `atmo-${dest.id}`, atmoColor, dest.type === "MOON" ? 0.5 : 0.9, starLight);
         noShadow(air);
       }
       const orbit = MeshBuilder.CreateTorus(`orbit-${dest.id}`, { diameter: dest.position.length() * 2, thickness: 0.025, tessellation: 96 }, this.scene);
@@ -823,7 +825,7 @@ class GameWorld {
         noShadow(bead);
         beads.push(bead);
       }
-      this.planetViews.set(dest.id, { body, clouds, ring, beads });
+      this.planetViews.set(dest.id, { body, surface, cloudDrift: 0, ring, beads });
     });
 
     // The player's ship
@@ -1068,7 +1070,9 @@ class GameWorld {
       const view = this.planetViews.get(dest.id);
       if (view) {
         view.body.rotation.y += delta * (0.08 + dest.radius * 0.01);
-        if (view.clouds) view.clouds.rotation.y += delta * (0.11 + dest.radius * 0.01);
+        // Clouds drift a little faster than the ground turns.
+        view.cloudDrift += delta * 0.004;
+        view.surface.setCloudOffset(view.cloudDrift);
       }
     }
     this.nearbyDestination = nearby;
@@ -1142,35 +1146,32 @@ class GameWorld {
     const maps = planetMaps(this.scene, dest.id, "high");
     const planet = MeshBuilder.CreateSphere("descent-planet", { diameter: R * 2, segments: 128 }, this.scene);
     planet.parent = this.root;
-    const mat = pbr(this.scene, "descent-planet-mat", Color3.White(), { roughness: dest.water ? 0.4 : 0.9 });
-    mat.albedoTexture = maps.albedo;
-    if (maps.emissive) {
-      mat.emissiveTexture = maps.emissive;
-      mat.emissiveColor = new Color3(1, 1, 1).scale(dest.id === "kyros" ? 1.4 : 0.9);
-    }
-    planet.material = mat;
     // Tilt the planet so the orbit passes over its equator (oceans, cities) instead of the polar cap.
     planet.rotation.set(Math.PI / 2 - 0.3, 0.6, 0);
-    let clouds: Mesh | null = null;
-    if (maps.clouds) {
-      clouds = MeshBuilder.CreateSphere("descent-clouds", { diameter: R * 2 * 1.007, segments: 96 }, this.scene);
-      clouds.parent = this.root;
-      const cm = pbr(this.scene, "descent-clouds-mat", Color3.White(), { roughness: 1 });
-      cm.albedoTexture = maps.clouds;
-      cm.useAlphaFromAlbedoTexture = true;
-      cm.transparencyMode = 2;
-      clouds.material = cm;
-      clouds.rotation.set(Math.PI / 2 - 0.3, 0.6, 0);
-      noShadow(clouds);
-    }
+    const tint = ATMOSPHERE_TINT[dest.id];
+    const atmoColor = new Color3(tint[0], tint[1], tint[2]);
+    const sunLight = { kind: "directional" as const, direction: sunDirection };
+    const surface = planetSurfaceMaterial(this.scene, planet, "descent-planet-mat", {
+      albedo: maps.albedo,
+      emissive: maps.emissive,
+      clouds: maps.clouds,
+      emissiveNightOnly: dest.id === "thalassa",
+      emissiveStrength: dest.id === "kyros" ? 1.6 : dest.id === "thalassa" ? 1.5 : 1.0,
+      water: dest.water,
+      atmosphere: atmoColor,
+      atmosphereStrength: dest.atmosphere ? 0.7 : 0,
+      sunColor: new Color3(1.7, 1.6, 1.48),
+      light: sunLight,
+    });
+    const clouds: Mesh | null = null;
     let atmosphere: Mesh | null = null;
     if (dest.atmosphere) {
-      atmosphere = MeshBuilder.CreateSphere("descent-atmosphere", { diameter: R * 2 * 1.05, segments: 64 }, this.scene);
+      atmosphere = MeshBuilder.CreateSphere("descent-atmosphere", { diameter: R * 2 * 1.035, segments: 96 }, this.scene);
       atmosphere.parent = this.root;
-      const t = ATMOSPHERE_TINT[dest.id];
-      atmosphere.material = atmosphereMaterial(this.scene, "descent-atmo", new Color3(t[0], t[1], t[2]), 0.9);
+      planetHaloMaterial(this.scene, atmosphere, "descent-atmo", atmoColor, 1.1, sunLight);
       noShadow(atmosphere);
     }
+    this.orbitSurface = surface;
     const ship = createShip(this.scene, this.root, { style: "kestrel" });
     const rig = getRig(ship)!;
     this.player = ship;
@@ -1225,7 +1226,8 @@ class GameWorld {
     orbit.rig.setThrottle(Math.max(pose.burn, airless && t > 4 ? smooth(norm(4, 4.6, t)) * 0.8 : 0));
     orbit.rig.setPlasma(pose.heat);
     orbit.rig.update(this.time);
-    if (orbit.clouds) orbit.clouds.rotation.z += delta * 0.01;
+    this.orbitCloudDrift += delta * 0.002;
+    this.orbitSurface?.setCloudOffset(this.orbitCloudDrift);
 
     // Camera drifts from a side view to a trailing shot as heating builds.
     const keys = [
@@ -1359,6 +1361,8 @@ class GameWorld {
     s.explorer.setEnabled(t > 11.0);
     s.explorer.position = Vector3.Lerp(hatchWorld, world.spawn, walk);
     s.explorer.rotation.y = Math.atan2(world.spawn.x - hatchWorld.x, world.spawn.z - hatchWorld.z);
+    this.walkPhase += delta * (world.airless ? 6.5 : 9.5);
+    animateExplorer(s.explorer, this.walkPhase, walk > 0.01 && walk < 0.99 ? 1 : 0, world.airless ? 0.4 : 1);
 
     // Camera
     const G1 = P.add(new Vector3(22, 2.6, -34));
@@ -1377,6 +1381,10 @@ class GameWorld {
     const rumble = clamp((throttle * 0.9) * (1 - toGame), 0, 1) * 0.05 * (above < 14 ? 1 : 0.2);
     this.aimCamera(camFinal.add(new Vector3(Math.sin(this.time * 51) * rumble, Math.cos(this.time * 43) * rumble, 0)), targetFinal);
 
+    // Focus on the ship while it lands, then on the explorer walking down the ramp.
+    const focusTarget = t > 11 ? s.explorer.position : ship.position;
+    this.render.setFocus(toGame > 0.5 ? null : Vector3.Distance(camFinal, focusTarget));
+
     // Overlays
     this.ui.heat.style.opacity = "0";
     this.audio.setRumble(clamp(throttle * 0.8, 0, 1) * (1 - toGame * 0.8));
@@ -1394,6 +1402,7 @@ class GameWorld {
     const s = this.surface!;
     this.seq = null;
     this.mode = "surface";
+    this.render.setFocus(null);
     s.ship.rotationQuaternion = null;
     s.ship.rotation.set(0, s.world.shipYaw, 0);
     s.ship.position.set(s.world.padCenter.x, s.world.padCenter.y + s.rig.groundClearance, s.world.padCenter.z);
@@ -1464,6 +1473,7 @@ class GameWorld {
     const G2 = P.add(new Vector3(-15, 3.4, -11));
     const camTarget = ship.position.add(new Vector3(0, 0.5, 0));
     const camPos = t < 3.5 ? G2 : Vector3.Lerp(G2, G2.add(new Vector3(-6, 2, -8)), smooth(norm(3.5, 6, t)));
+    this.render.setFocus(Vector3.Distance(camPos, camTarget));
     const rumble = smooth(norm(0.6, 1.6, t)) * (1 - smooth(norm(4, 6.5, t))) * 0.06;
     this.aimCamera(camPos.add(new Vector3(Math.sin(this.time * 51) * rumble, Math.cos(this.time * 43) * rumble, 0)), camTarget);
 
@@ -1823,11 +1833,19 @@ class GameWorld {
     if (!this.player || !this.surface) return;
     const axis = this.input.axis();
     const direction = new Vector3(axis.x, 0, axis.y);
-    if (direction.lengthSquared() > 0.02) {
+    const moving = direction.lengthSquared() > 0.02;
+    // Low gravity on airless moons: a slower, loping stride.
+    const lowG = this.surface.world.airless;
+    if (moving) {
       direction.normalize();
       this.player.position.addInPlace(direction.scale(5.4 * delta));
-      this.player.rotation.y = Math.atan2(direction.x, direction.z);
+      // Turn smoothly instead of snapping to the new heading.
+      const target = Math.atan2(direction.x, direction.z);
+      this.player.rotation.y += wrapAngle(target - this.player.rotation.y) * clamp(delta * 12, 0, 1);
     }
+    this.walkBlend = lerp(this.walkBlend, moving ? 1 : 0, clamp(delta * 8, 0, 1));
+    this.walkPhase += delta * (lowG ? 6.5 : 9.5) * this.walkBlend;
+    animateExplorer(this.player, this.walkPhase, this.walkBlend, lowG ? 0.4 : 1);
     const radius = Math.hypot(this.player.position.x, this.player.position.z);
     if (radius > WALK_RADIUS) {
       this.player.position.x *= WALK_RADIUS / radius;

@@ -13,12 +13,14 @@ import { buildLumenCity, buildVorthakFortress, type LumenCity, type Obstacle, ty
 import { createEmbers, createSmoke } from "./fx";
 import type { Destination } from "./gameData";
 import { planetMaps } from "./planets";
+import { planetSurfaceMaterial } from "./planetShader";
 import {
   IS_MOBILE, createRock, createSkyDome, createTerrain, fbm, keepTexture, naturalSurface, nebulaTexture, noShadow, normalMapFromCanvas, pbr, ridged, smoothstep, unlit,
   type RenderRig,
 } from "./realism";
 import { getRig, createShip } from "./ship";
 import { createLava, createOcean } from "./water";
+import { SKY_PRESETS, createPhysicalSky, type PhysicalSky, type SkyParams } from "./sky";
 
 export type LightPreset = {
   sun: number;
@@ -135,22 +137,60 @@ function sunDisc(ctx: WorldCtx, direction: Vector3, color: Color3, radius: numbe
 }
 
 /** A neighbouring planet hanging in the sky of an airless moon. */
-function skyPlanet(ctx: WorldCtx, id: Destination["id"], direction: Vector3, diameter: number) {
+function skyPlanet(ctx: WorldCtx, id: Destination["id"], direction: Vector3, diameter: number, sunDirection: Vector3) {
   const maps = planetMaps(ctx.scene, id, "low");
-  const planet = MeshBuilder.CreateSphere("sky-planet", { diameter, segments: 48 }, ctx.scene);
+  const planet = MeshBuilder.CreateSphere("sky-planet", { diameter, segments: 64 }, ctx.scene);
   planet.parent = ctx.root;
   planet.position = direction.normalizeToNew().scale(260);
   planet.infiniteDistance = true;
-  const mat = pbr(ctx.scene, "sky-planet-mat", Color3.White(), { roughness: 0.85 });
-  mat.albedoTexture = maps.albedo;
-  if (maps.emissive) {
-    mat.emissiveTexture = maps.emissive;
-    mat.emissiveColor = new Color3(0.4, 0.4, 0.4);
-  }
-  planet.material = mat;
   planet.rotation.y = 1.4;
+  // Lit by the same sun as the moon's surface, so it shows a real crescent/gibbous phase.
+  planetSurfaceMaterial(ctx.scene, planet, "sky-planet-mat", {
+    albedo: maps.albedo,
+    emissive: maps.emissive,
+    clouds: maps.clouds,
+    emissiveNightOnly: true,
+    emissiveStrength: 1.4,
+    water: true,
+    atmosphere: new Color3(0.35, 0.6, 1.25),
+    atmosphereStrength: 0.8,
+    sunColor: new Color3(2.2, 2.1, 1.95),
+    light: { kind: "directional", direction: sunDirection },
+  });
   noShadow(planet);
   return planet;
+}
+
+function hexOf(c: Color3) {
+  const m = Math.max(c.r, c.g, c.b, 1e-6);
+  return new Color3(c.r / m, c.g / m, c.b / m).toHexString();
+}
+
+/**
+ * Physically based sky for worlds with air. Fog, clear colour, sunlight colour and sky light are all
+ * taken from the simulated atmosphere so that distant terrain dissolves into the real horizon colour.
+ */
+function physicalSky(
+  ctx: WorldCtx,
+  name: string,
+  sunDirection: Vector3,
+  preset: SkyParams,
+  light: { sun: number; ambient: number; env: number; fogDensity: number },
+): PhysicalSky {
+  const sky = createPhysicalSky(ctx.scene, name, sunDirection, preset);
+  sky.mesh.parent = ctx.root;
+  noShadow(sky.mesh);
+  fog(ctx, sky.horizon, light.fogDensity);
+  const transmitted = Math.max(sky.sunTint.r, sky.sunTint.g, sky.sunTint.b);
+  ctx.setLighting({
+    sun: light.sun * (0.45 + 0.55 * transmitted) * (1 - preset.cloudCoverage * 0.35),
+    ambient: light.ambient,
+    ambientColor: hexOf(Color3.Lerp(sky.zenith, sky.horizon, 0.35)),
+    env: light.env,
+    sunColor: hexOf(sky.sunTint),
+    sunDirection,
+  });
+  return sky;
 }
 
 function fog(ctx: WorldCtx, color: Color3, density: number) {
@@ -306,6 +346,75 @@ function grassMaterial(scene: Scene, repetitions: number) {
   return mat;
 }
 
+const crackCache = new WeakMap<Scene, DynamicTexture>();
+
+/**
+ * Seamless glowing fissure map (periodic Worley noise): thin bright seams where cooling crust plates meet,
+ * wider molten pools where three plates meet.
+ */
+function lavaCrackTexture(scene: Scene) {
+  let tex = crackCache.get(scene);
+  if (tex) return tex;
+  const size = IS_MOBILE ? 256 : 512;
+  const cells = 12;
+  let seed = 11;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+  };
+  const pts: Array<[number, number, number, number]> = [];
+  // Each crust plate gets its own heat: some edges glow bright, many have crusted over.
+  for (let j = 0; j < cells; j += 1) for (let i = 0; i < cells; i += 1) pts.push([(i + rand()) / cells, (j + rand()) / cells, rand(), 0.6 + rand() * 0.9]);
+  tex = new DynamicTexture("lava-cracks", size, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  const img = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const u = x / size;
+      const v = y / size;
+      let f1 = 9;
+      let f2 = 9;
+      let h1 = 0;
+      let h2 = 0;
+      let w1 = 1;
+      for (const [px, py, heat, width] of pts) {
+        for (let oy = -1; oy <= 1; oy += 1) {
+          for (let ox = -1; ox <= 1; ox += 1) {
+            const d = Math.hypot(u - px - ox, v - py - oy);
+            if (d < f1) {
+              f2 = f1;
+              h2 = h1;
+              f1 = d;
+              h1 = heat;
+              w1 = width;
+            } else if (d < f2) {
+              f2 = d;
+              h2 = heat;
+            }
+          }
+        }
+      }
+      const edge = f2 - f1;
+      // A seam glows only where both neighbouring plates are still hot.
+      const edgeHeat = Math.max(0, Math.min(h1, h2) - 0.45) / 0.55;
+      const seam = Math.max(0, 1 - edge / (0.008 * w1));
+      const heat = Math.pow(seam, 1.8) * edgeHeat;
+      const o = (y * size + x) * 4;
+      img.data[o] = 255 * Math.min(1, heat * 1.1);
+      img.data[o + 1] = 255 * Math.min(1, heat * heat * 0.55);
+      img.data[o + 2] = 255 * heat * heat * heat * 0.12;
+      img.data[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  tex.update(false);
+  tex.wrapU = Texture.WRAP_ADDRESSMODE;
+  tex.wrapV = Texture.WRAP_ADDRESSMODE;
+  keepTexture(tex);
+  crackCache.set(scene, tex);
+  return tex;
+}
+
 type Builder = (ctx: WorldCtx, dest: Destination) => SurfaceWorld;
 
 // ---------------------------------------------------------------------------
@@ -318,7 +427,7 @@ const aurelia: Builder = (ctx, dest) => {
   ctx.scene.fogMode = Scene.FOGMODE_NONE;
   ctx.setLighting({ sun: 5, ambient: 0.07, ambientColor: "#9db8e0", env: 0.12, sunColor: "#fff3e0", sunDirection });
   const skyMeshes = [starSky(ctx, 0.5)];
-  skyMeshes.push(skyPlanet(ctx, "thalassa", new Vector3(0.35, 0.34, 0.87), 62));
+  skyMeshes.push(skyPlanet(ctx, "thalassa", new Vector3(0.35, 0.34, 0.87), 62, sunDirection));
   sunDisc(ctx, sunDirection, new Color3(10, 9, 7.5), 5);
 
   const craters = craterField(31, 16, 5, 16, 36);
@@ -388,14 +497,8 @@ const aurelia: Builder = (ctx, dest) => {
 // ---------------------------------------------------------------------------
 
 const ax44: Builder = (ctx, dest) => {
-  const haze = new Color3(0.03, 0.09, 0.1);
-  fog(ctx, haze, 0.021);
   const sunDirection = new Vector3(0.1, -1, 0.25).normalize();
-  ctx.setLighting({ sun: 2.4, ambient: 1.25, ambientColor: "#7fc3c4", env: 0.4, sunColor: "#9fd8d8", sunDirection });
-  const sky = createSkyDome(ctx.scene, "storm-sky", new Color3(0.02, 0.09, 0.11), new Color3(0.07, 0.22, 0.24), Color3.Black());
-  sky.parent = ctx.root;
-  noShadow(sky);
-  addClouds(ctx, 16, new Color3(0.12, 0.3, 0.32), 55, 90);
+  const sky = physicalSky(ctx, "storm-sky", sunDirection, SKY_PRESETS.ax44, { sun: 2.6, ambient: 1.25, env: 0.4, fogDensity: 0.019 }).mesh;
   const ground = createTerrain(ctx.scene, "textured-surface", 170, 170, 190, (x, z) => {
     const r = Math.hypot(x, z);
     const wall = smoothstep(25, 37, r);
@@ -450,15 +553,8 @@ const ax44: Builder = (ctx, dest) => {
 // ---------------------------------------------------------------------------
 
 const tght5: Builder = (ctx, dest) => {
-  const haze = new Color3(0.2, 0.14, 0.27);
-  fog(ctx, haze, 0.011);
   const sunDirection = new Vector3(-0.55, -0.32, 0.6).normalize();
-  ctx.setLighting({ sun: 4.0, ambient: 1.3, ambientColor: "#9a82c8", env: 0.7, sunColor: "#ffbc90", sunDirection });
-  const sky = createSkyDome(ctx.scene, "dusk-sky", new Color3(0.06, 0.04, 0.16), new Color3(0.6, 0.34, 0.45), new Color3(0.2, 0.14, 0.27));
-  sky.parent = ctx.root;
-  noShadow(sky);
-  addClouds(ctx, 18, new Color3(0.7, 0.45, 0.6), 48, 100);
-  sunDisc(ctx, sunDirection, new Color3(7, 3.4, 2), 8);
+  const sky = physicalSky(ctx, "dusk-sky", sunDirection, SKY_PRESETS.tght5, { sun: 4.4, ambient: 1.1, env: 0.75, fogDensity: 0.0095 }).mesh;
   const ground = createTerrain(ctx.scene, "textured-surface", 170, 170, 190, (x, z) => {
     const r = Math.hypot(x, z);
     return smoothstep(27, 70, r) * (ridged(x * 0.03, z * 0.03, 5, 61) * 18 + fbm(x * 0.05, z * 0.05, 4, 3) * 5);
@@ -492,17 +588,12 @@ const tght5: Builder = (ctx, dest) => {
 // ---------------------------------------------------------------------------
 
 const thalassa: Builder = (ctx, dest) => {
-  const horizon = new Color3(0.68, 0.8, 0.88);
-  const zenith = new Color3(0.14, 0.34, 0.66);
-  fog(ctx, horizon, 0.0068);
   const sunDirection = new Vector3(-0.6, -0.42, 0.62).normalize();
-  const sunColor = new Color3(1, 0.92, 0.8);
-  ctx.setLighting({ sun: 3.6, ambient: 0.5, ambientColor: "#a9c6e8", env: 0.85, sunColor: "#fff1dc", sunDirection });
-  const sky = createSkyDome(ctx.scene, "thalassa-sky", zenith, horizon, new Color3(0.4, 0.55, 0.62));
-  sky.parent = ctx.root;
-  noShadow(sky);
-  addClouds(ctx, 22, new Color3(1, 1, 1), 60, 110);
-  sunDisc(ctx, sunDirection, new Color3(9, 8, 6), 7);
+  const atmo = physicalSky(ctx, "thalassa-sky", sunDirection, SKY_PRESETS.thalassa, { sun: 4.2, ambient: 0.6, env: 0.9, fogDensity: 0.0055 });
+  const sky = atmo.mesh;
+  const horizon = atmo.horizon;
+  const zenith = atmo.zenith;
+  const sunColor = atmo.sunTint;
 
   const waterLevel = -1.1;
   const island = (x: number, z: number) => Math.hypot(x / 44, (z - 14) / 50);
@@ -575,17 +666,12 @@ const thalassa: Builder = (ctx, dest) => {
 // ---------------------------------------------------------------------------
 
 const nereid: Builder = (ctx, dest) => {
-  const horizon = new Color3(0.86, 0.91, 0.95);
-  const zenith = new Color3(0.36, 0.52, 0.72);
-  fog(ctx, horizon, 0.0085);
   const sunDirection = new Vector3(-0.5, -0.28, 0.65).normalize();
-  const sunColor = new Color3(1, 0.95, 0.88);
-  ctx.setLighting({ sun: 3.1, ambient: 0.7, ambientColor: "#c3d8f0", env: 0.9, sunColor: "#fff4e8", sunDirection });
-  const sky = createSkyDome(ctx.scene, "ice-sky", zenith, horizon, new Color3(0.7, 0.78, 0.85));
-  sky.parent = ctx.root;
-  noShadow(sky);
-  addClouds(ctx, 14, new Color3(0.95, 0.97, 1), 70, 100);
-  sunDisc(ctx, sunDirection, new Color3(6, 5.6, 5), 6);
+  const atmo = physicalSky(ctx, "ice-sky", sunDirection, SKY_PRESETS.nereid, { sun: 3.8, ambient: 0.8, env: 0.95, fogDensity: 0.0075 });
+  const sky = atmo.mesh;
+  const horizon = atmo.horizon;
+  const zenith = atmo.zenith;
+  const sunColor = atmo.sunTint;
   const waterLevel = -1.3;
   const ground = createTerrain(
     ctx.scene,
@@ -662,14 +748,10 @@ const nereid: Builder = (ctx, dest) => {
 // ---------------------------------------------------------------------------
 
 const kyros: Builder = (ctx, dest) => {
-  const haze = new Color3(0.2, 0.07, 0.04);
-  fog(ctx, haze, 0.0085);
   const sunDirection = new Vector3(-0.25, -0.75, 0.6).normalize();
-  ctx.setLighting({ sun: 4.6, ambient: 1.6, ambientColor: "#d8805a", env: 0.7, sunColor: "#ffb080", sunDirection });
-  const sky = createSkyDome(ctx.scene, "ash-sky", new Color3(0.05, 0.015, 0.012), new Color3(0.62, 0.2, 0.08), new Color3(0.2, 0.07, 0.04));
-  sky.parent = ctx.root;
-  noShadow(sky);
-  addClouds(ctx, 20, new Color3(0.28, 0.1, 0.07), 42, 100);
+  const atmo = physicalSky(ctx, "ash-sky", sunDirection, SKY_PRESETS.kyros, { sun: 5.2, ambient: 1.6, env: 0.7, fogDensity: 0.0075 });
+  const sky = atmo.mesh;
+  const haze = atmo.horizon;
   const lavaLevel = -2.4;
   const ground = createTerrain(
     ctx.scene,
@@ -687,9 +769,16 @@ const kyros: Builder = (ctx, dest) => {
     (_x, _z, h) => (h < -1 ? new Color3(0.6, 0.28, 0.12) : Color3.White()),
   );
   ground.parent = ctx.root;
-  ground.material = naturalSurface(ctx.scene, "ground", assets.terrain.basalt, new Color3(1.15, 0.95, 0.88), 22);
+  const groundMat = naturalSurface(ctx.scene, "ground", assets.terrain.basalt, new Color3(1.15, 0.95, 0.88), 22);
+  // Fissures of molten rock glow through the cooling crust.
+  const cracks = lavaCrackTexture(ctx.scene);
+  cracks.uScale = 17;
+  cracks.vScale = 17;
+  groundMat.emissiveTexture = cracks;
+  groundMat.emissiveColor = new Color3(2.4, 0.9, 0.3);
+  ground.material = groundMat;
   noShadow(ground);
-  const lava = createLava(ctx.scene, 1800, lavaLevel, haze, 0.0085);
+  const lava = createLava(ctx.scene, 1800, lavaLevel, haze, 0.0075);
   lava.parent = ctx.root;
   const lavaLight = new PointLight("lava-glow", new Vector3(0, -1, 8), ctx.scene);
   lavaLight.diffuse = new Color3(1, 0.4, 0.12);

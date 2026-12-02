@@ -1,11 +1,14 @@
 // Small models used by the surface missions: the explorer, swarm creatures, collectibles and structures.
 import { Color3 } from "@babylonjs/core/Maths/math.color";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
+import type { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { MeshBuilder } from "@babylonjs/core/Meshes/meshBuilder";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { PointLight } from "@babylonjs/core/Lights/pointLight";
 import type { Scene } from "@babylonjs/core/scene";
-import { noShadow, pbr, type SurfaceOptions } from "./realism";
+import { DynamicTexture } from "@babylonjs/core/Materials/Textures/dynamicTexture";
+import type { Texture } from "@babylonjs/core/Materials/Textures/texture";
+import { keepTexture, noShadow, normalMapFromCanvas, pbr, type SurfaceOptions } from "./realism";
 
 export const CYAN = Color3.FromHexString("#31dce8");
 export const TEAL = Color3.FromHexString("#12bfc4");
@@ -16,10 +19,90 @@ export function material(scene: Scene, name: string, diffuse: Color3, emissive?:
   return pbr(scene, name, diffuse, { roughness: 0.55, ...options, emissive: emissive ?? Color3.Black(), alpha });
 }
 
+const fabricCache = new WeakMap<Scene, { albedo: Texture; normal: Texture }>();
+
+/** Spacesuit fabric: woven outer layer, quilted seams with stitching, scuffs and dust. */
+function suitFabric(scene: Scene) {
+  let maps = fabricCache.get(scene);
+  if (maps) return maps;
+  const size = 512;
+  const colour = document.createElement("canvas");
+  colour.width = size;
+  colour.height = size;
+  const height = document.createElement("canvas");
+  height.width = size;
+  height.height = size;
+  const c = colour.getContext("2d")!;
+  const h = height.getContext("2d")!;
+  c.fillStyle = "#dcd8cf";
+  c.fillRect(0, 0, size, size);
+  h.fillStyle = "#808080";
+  h.fillRect(0, 0, size, size);
+  let seed = 5;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+  };
+  // Weave: alternating warp and weft threads.
+  for (let y = 0; y < size; y += 2) {
+    for (let x = 0; x < size; x += 2) {
+      const over = ((x >> 1) + (y >> 1)) % 2 === 0;
+      h.fillStyle = over ? "#8c8c8c" : "#747474";
+      h.fillRect(x, y, 2, 2);
+      if (rand() > 0.6) {
+        c.fillStyle = `rgba(${rand() > 0.5 ? "255,255,250" : "150,145,135"},0.12)`;
+        c.fillRect(x, y, 2, 2);
+      }
+    }
+  }
+  // Quilted panels: seams every 64 px with a row of stitches beside each seam.
+  for (let y = 32; y < size; y += 64) {
+    h.fillStyle = "#3a3a3a";
+    h.fillRect(0, y - 2, size, 4);
+    c.fillStyle = "rgba(120,115,105,0.55)";
+    c.fillRect(0, y - 1, size, 2);
+    for (let x = 0; x < size; x += 8) {
+      h.fillStyle = "#b8b8b8";
+      h.fillRect(x, y + 5, 4, 2);
+      c.fillStyle = "rgba(170,165,150,0.7)";
+      c.fillRect(x, y + 5, 4, 1);
+    }
+    // Puffed padding between seams.
+    const g = h.createLinearGradient(0, y + 2, 0, y + 62);
+    g.addColorStop(0, "rgba(255,255,255,0)");
+    g.addColorStop(0.5, "rgba(255,255,255,0.18)");
+    g.addColorStop(1, "rgba(255,255,255,0)");
+    h.fillStyle = g;
+    h.fillRect(0, y + 2, size, 60);
+  }
+  // Dust and scuffs.
+  for (let i = 0; i < 60; i += 1) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 8 + rand() * 40;
+    const g = c.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(110,95,75,${(0.05 + rand() * 0.12).toFixed(3)})`);
+    g.addColorStop(1, "rgba(110,95,75,0)");
+    c.fillStyle = g;
+    c.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  const albedo = new DynamicTexture("suit-fabric", size, scene, true);
+  (albedo.getContext() as unknown as CanvasRenderingContext2D).drawImage(colour, 0, 0);
+  albedo.update(true);
+  maps = { albedo: keepTexture(albedo), normal: keepTexture(normalMapFromCanvas(scene, "suit-fabric-normal", height, 1.4)) };
+  fabricCache.set(scene, maps);
+  return maps;
+}
+
 export function createExplorer(scene: Scene, parent: TransformNode) {
   const explorer = new TransformNode("explorer", scene);
   explorer.parent = parent;
-  const suit = material(scene, "explorer-suit", Color3.FromHexString("#d9d6cf"), undefined, 1, { roughness: 0.82 });
+  const suit = material(scene, "explorer-suit", Color3.White(), undefined, 1, { roughness: 0.88 });
+  const fabric = suitFabric(scene);
+  suit.albedoTexture = fabric.albedo;
+  suit.bumpTexture = fabric.normal;
+  suit.invertNormalMapY = true;
+  suit.specularIntensity = 0.35;
   const trim = material(scene, "explorer-trim", Color3.FromHexString("#a6481f"), undefined, 1, { roughness: 0.75 });
   const visor = material(scene, "explorer-visor", Color3.FromHexString("#c9cdd0"), undefined, 1, { roughness: 0.5, metallic: 0.2 });
   const joint = material(scene, "explorer-joints", Color3.FromHexString("#34444c"), undefined, 1, { roughness: 0.6, metallic: 0.4 });
@@ -41,28 +124,97 @@ export function createExplorer(scene: Scene, parent: TransformNode) {
   faceShield.position.set(0, 1.84, 0.28);
   faceShield.parent = explorer;
   faceShield.material = material(scene, "face-shield", Color3.FromHexString("#b07a2a"), undefined, 1, { metallic: 1, roughness: 0.05, clearCoat: 1 });
-  const pack = MeshBuilder.CreateBox("explorer-pack", { width: 0.55, height: 0.78, depth: 0.3 }, scene);
-  pack.position.set(0, 1.12, -0.31);
+  // Life-support pack: a hard composite shell with two oxygen bottles, a vent grille and a status light.
+  const shell = material(scene, "pack-shell", Color3.FromHexString("#e4e2dc"), undefined, 1, { roughness: 0.45, clearCoat: 0.3 });
+  const metal = material(scene, "pack-metal", Color3.FromHexString("#9aa3a9"), undefined, 1, { roughness: 0.3, metallic: 0.9 });
+  const pack = MeshBuilder.CreateCapsule("explorer-pack", { height: 0.82, radius: 0.16, tessellation: 18 }, scene);
+  pack.scaling.set(1.75, 1, 0.95);
+  pack.position.set(0, 1.12, -0.32);
   pack.parent = explorer;
-  pack.material = trim;
+  pack.material = shell;
+  for (const side of [-1, 1]) {
+    const tank = MeshBuilder.CreateCapsule("oxygen-bottle", { height: 0.62, radius: 0.075, tessellation: 14 }, scene);
+    tank.parent = pack;
+    tank.scaling.set(1 / 1.75, 1, 1 / 0.95);
+    tank.position.set(side * 0.085, 0.02, -0.13);
+    tank.material = metal;
+    const valve = MeshBuilder.CreateCylinder("bottle-valve", { height: 0.06, diameter: 0.05, tessellation: 10 }, scene);
+    valve.parent = pack;
+    valve.scaling.set(1 / 1.75, 1, 1 / 0.95);
+    valve.position.set(side * 0.085, 0.35, -0.13);
+    valve.material = joint;
+  }
+  for (let i = 0; i < 4; i += 1) {
+    const slat = MeshBuilder.CreateBox("pack-vent", { width: 0.16, height: 0.018, depth: 0.02 }, scene);
+    slat.parent = pack;
+    slat.scaling.set(1 / 1.75, 1, 1 / 0.95);
+    slat.position.set(0, -0.22 - i * 0.04, -0.15);
+    slat.material = joint;
+  }
+  const status = MeshBuilder.CreateSphere("pack-status", { diameter: 0.035, segments: 8 }, scene);
+  status.parent = pack;
+  status.position.set(0.07, 0.3, -0.15);
+  status.material = material(scene, "pack-status-mat", Color3.Black(), new Color3(0.2, 2.6, 1.2));
+  noShadow(status);
+
   const chest = MeshBuilder.CreateBox("suit-pressure-harness", { width: 0.52, height: 0.11, depth: 0.1 }, scene);
   chest.position.set(0, 1.27, 0.35);
   chest.parent = explorer;
   chest.material = joint;
+  // Jointed limbs so the explorer actually walks: hips and shoulders are pivots driven by animateExplorer.
+  const hips: TransformNode[] = [];
+  const knees: TransformNode[] = [];
+  const shoulders: TransformNode[] = [];
   for (const side of [-1, 1]) {
-    const limb = MeshBuilder.CreateCylinder(`explorer-leg-${side}`, { height: 0.72, diameter: 0.23, tessellation: 16 }, scene);
-    limb.position.set(side * 0.18, 0.38, 0);
-    limb.parent = explorer;
-    limb.material = suit;
+    const hip = new TransformNode(`explorer-hip-${side}`, scene);
+    hip.parent = explorer;
+    hip.position.set(side * 0.18, 0.78, 0);
+    const thigh = MeshBuilder.CreateCylinder(`explorer-thigh-${side}`, { height: 0.42, diameterTop: 0.25, diameterBottom: 0.21, tessellation: 16 }, scene);
+    thigh.parent = hip;
+    thigh.position.y = -0.2;
+    thigh.material = suit;
+    const knee = new TransformNode(`explorer-knee-${side}`, scene);
+    knee.parent = hip;
+    knee.position.y = -0.4;
+    const kneePad = MeshBuilder.CreateSphere(`explorer-kneepad-${side}`, { diameter: 0.21, segments: 10 }, scene);
+    kneePad.parent = knee;
+    kneePad.position.z = 0.03;
+    kneePad.material = joint;
+    const shin = MeshBuilder.CreateCylinder(`explorer-shin-${side}`, { height: 0.34, diameterTop: 0.2, diameterBottom: 0.18, tessellation: 16 }, scene);
+    shin.parent = knee;
+    shin.position.y = -0.18;
+    shin.material = suit;
+    const boot = MeshBuilder.CreateBox(`magnetic-boot-${side}`, { width: 0.26, height: 0.18, depth: 0.36 }, scene);
+    boot.parent = knee;
+    boot.position.set(0, -0.31, 0.06);
+    boot.material = joint;
+    hips.push(hip);
+    knees.push(knee);
+
     const shoulder = MeshBuilder.CreateSphere(`shoulder-plating-${side}`, { diameter: 0.29, segments: 14 }, scene);
     shoulder.position.set(side * 0.4, 1.35, 0);
     shoulder.parent = explorer;
     shoulder.material = suit;
-    const boot = MeshBuilder.CreateBox(`magnetic-boot-${side}`, { width: 0.26, height: 0.18, depth: 0.34 }, scene);
-    boot.position.set(side * 0.19, 0.1, 0.09);
-    boot.parent = explorer;
-    boot.material = joint;
+    const pivot = new TransformNode(`explorer-shoulder-${side}`, scene);
+    pivot.parent = explorer;
+    pivot.position.set(side * 0.44, 1.33, 0);
+    pivot.rotation.z = side * 0.12;
+    const arm = MeshBuilder.CreateCylinder(`explorer-arm-${side}`, { height: 0.56, diameterTop: 0.17, diameterBottom: 0.14, tessellation: 12 }, scene);
+    arm.parent = pivot;
+    arm.position.y = -0.3;
+    arm.material = suit;
+    // Orange mission band on each upper arm, matching the ship's livery.
+    const band = MeshBuilder.CreateCylinder(`explorer-arm-band-${side}`, { height: 0.06, diameter: 0.18, tessellation: 14 }, scene);
+    band.parent = pivot;
+    band.position.y = -0.12;
+    band.material = trim;
+    const glove = MeshBuilder.CreateSphere(`explorer-glove-${side}`, { diameter: 0.15, segments: 10 }, scene);
+    glove.parent = pivot;
+    glove.position.y = -0.62;
+    glove.material = joint;
+    shoulders.push(pivot);
   }
+  explorer.metadata = { walk: { hips, knees, shoulders, torso, helmet, pack } };
   const shadow = MeshBuilder.CreateDisc("explorer-contact-shadow", { radius: 0.65, tessellation: 20 }, scene);
   shadow.rotation.x = Math.PI / 2;
   shadow.position.y = 0.015;
@@ -70,6 +222,32 @@ export function createExplorer(scene: Scene, parent: TransformNode) {
   shadow.material = material(scene, "explorer-shadow", Color3.Black(), Color3.Black(), 0.22);
   noShadow(shadow);
   return explorer;
+}
+
+type WalkRig = { hips: TransformNode[]; knees: TransformNode[]; shoulders: TransformNode[]; torso: Mesh; helmet: Mesh; pack: Mesh };
+
+/**
+ * Walk cycle: legs swing from the hip with the knee bending on the forward swing, arms counter-swing,
+ * and the body rises and falls twice per stride. `speed` is 0 (standing) to 1 (full walk);
+ * `gravity` < 1 gives the longer, bouncier gait of low-gravity moons.
+ */
+export function animateExplorer(explorer: TransformNode, phase: number, speed: number, gravity = 1) {
+  const rig = (explorer.metadata as { walk?: WalkRig } | null)?.walk;
+  if (!rig) return;
+  const swing = 0.62 * speed;
+  for (let i = 0; i < 2; i += 1) {
+    const p = phase + (i === 0 ? 0 : Math.PI);
+    rig.hips[i].rotation.x = Math.sin(p) * swing;
+    rig.knees[i].rotation.x = Math.max(0, -Math.cos(p)) * 0.9 * speed;
+    rig.shoulders[i].rotation.x = -Math.sin(p) * swing * 0.7;
+  }
+  const bob = Math.abs(Math.sin(phase)) * 0.06 * speed * (gravity < 1 ? 2.2 : 1);
+  const breathe = Math.sin(phase * 0.25) * 0.008 * (1 - speed);
+  rig.torso.position.y = 1.05 + bob + breathe;
+  rig.helmet.position.y = 1.83 + bob + breathe;
+  rig.pack.position.y = 1.12 + bob + breathe;
+  // Lean slightly into the walk.
+  explorer.rotation.x = 0.06 * speed;
 }
 
 export function createAlien(scene: Scene, parent: TransformNode, index: number) {

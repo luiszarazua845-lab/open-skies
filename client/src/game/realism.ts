@@ -24,6 +24,9 @@ import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
 import { DefaultRenderingPipeline } from "@babylonjs/core/PostProcesses/RenderPipeline/Pipelines/defaultRenderingPipeline";
 import { ReflectionProbe } from "@babylonjs/core/Probes/reflectionProbe";
+import "@babylonjs/core/Rendering/geometryBufferRendererSceneComponent";
+import { SSAO2RenderingPipeline } from "@babylonjs/core/PostProcesses/RenderPipeline/Pipelines/ssao2RenderingPipeline";
+import { DepthOfFieldEffectBlurLevel } from "@babylonjs/core/PostProcesses/depthOfFieldEffect";
 import type { Scene } from "@babylonjs/core/scene";
 
 /** Phones get lighter shadow maps and effects so frame rate stays smooth. */
@@ -327,19 +330,37 @@ export function createTerrain(
 ) {
   const ground = MeshBuilder.CreateGround(name, { width, height: depth, subdivisions, updatable: true }, scene);
   const positions = ground.getVerticesData(VertexBuffer.PositionKind)!;
-  const colors: number[] = [];
   for (let i = 0; i < positions.length; i += 3) {
     positions[i + 1] = heightAt(positions[i], positions[i + 2]);
-    if (colorAt) {
-      const c = colorAt(positions[i], positions[i + 2], positions[i + 1]);
-      colors.push(c.r, c.g, c.b, 1);
-    }
   }
-  if (colorAt) ground.setVerticesData(VertexBuffer.ColorKind, colors);
   ground.updateVerticesData(VertexBuffer.PositionKind, positions);
   const normals: number[] = [];
   VertexData.ComputeNormals(positions, ground.getIndices()!, normals);
   ground.updateVerticesData(VertexBuffer.NormalKind, normals);
+
+  // Vertex colour breaks up texture tiling the way real ground varies: broad patches of lighter and darker
+  // soil, darker bare rock on steep faces, and cavities (local hollows) that collect shadow and dust.
+  const colors: number[] = [];
+  for (let i = 0, v = 0; i < positions.length; i += 3, v += 4) {
+    const x = positions[i];
+    const y = positions[i + 1];
+    const z = positions[i + 2];
+    const base = colorAt ? colorAt(x, z, y) : Color3.White();
+    const patch = 0.78 + fbm(x * 0.022 + 31, z * 0.022 - 7, 4, 77) * 0.42;
+    const fine = 0.92 + fbm(x * 0.16, z * 0.16, 3, 21) * 0.16;
+    const ny = normals[i + 1];
+    const steep = smoothstep(0.9, 0.55, ny);
+    const rock = 1 - steep * 0.38;
+    const hollow = Math.max(0, heightAt(x + 1.5, z) + heightAt(x - 1.5, z) + heightAt(x, z + 1.5) + heightAt(x, z - 1.5) - 4 * y);
+    const cavity = 1 - Math.min(0.3, hollow * 0.12);
+    const k = patch * fine * rock * cavity;
+    // Steep rock is slightly cooler in tone than the soil around it.
+    colors[v] = base.r * k * (1 - steep * 0.06);
+    colors[v + 1] = base.g * k;
+    colors[v + 2] = base.b * k * (1 + steep * 0.04);
+    colors[v + 3] = 1;
+  }
+  ground.setVerticesData(VertexBuffer.ColorKind, colors);
   ground.refreshBoundingInfo();
   ground.receiveShadows = true;
   return ground;
@@ -482,6 +503,8 @@ export type RenderRig = {
   captureEnvironment(meshes: Mesh[], intensity: number): void;
   /** Register every mesh under a node as a shadow caster/receiver. */
   registerShadows(meshes: Mesh[]): void;
+  /** Shallow depth of field focused at `distance` scene units, or null to switch it off. */
+  setFocus(distance: number | null): void;
 };
 
 export function createRenderRig(scene: Scene, camera: Camera): RenderRig {
@@ -505,6 +528,24 @@ export function createRenderRig(scene: Scene, camera: Camera): RenderRig {
   probe.refreshRate = 90;
   probe.position = new Vector3(0, 2, 0);
   scene.environmentTexture = probe.cubeTexture;
+
+  // Ambient occlusion darkens creases and contact points (feet, landing pads, rocks on soil) like real
+  // bounce light does. Desktop only: it costs a second geometry pass. Add ?ao=0 to the URL to compare.
+  const wantAO = !IS_MOBILE && new URLSearchParams(window.location.search).get("ao") !== "0";
+  if (wantAO) {
+    try {
+      const ssao = new SSAO2RenderingPipeline("ao", scene, { ssaoRatio: 0.5, blurRatio: 1 }, [camera], true);
+      ssao.radius = 1.6;
+      ssao.totalStrength = 1.1;
+      ssao.base = 0.1;
+      ssao.samples = 16;
+      ssao.maxZ = 120;
+      ssao.minZAspect = 0.4;
+      ssao.expensiveBlur = true;
+    } catch {
+      // Without WebGL2 support for the geometry buffer the scene simply renders without AO.
+    }
+  }
 
   const pipeline = new DefaultRenderingPipeline("filmic", true, scene, [camera]);
   pipeline.samples = IS_MOBILE ? 1 : 4;
@@ -530,6 +571,8 @@ export function createRenderRig(scene: Scene, camera: Camera): RenderRig {
   pipeline.chromaticAberration.radialIntensity = 0.6;
   pipeline.sharpenEnabled = true;
   pipeline.sharpen.edgeAmount = 0.25;
+  pipeline.depthOfFieldBlurLevel = DepthOfFieldEffectBlurLevel.Low;
+  pipeline.depthOfFieldEnabled = false;
 
   return {
     sun,
@@ -543,6 +586,18 @@ export function createRenderRig(scene: Scene, camera: Camera): RenderRig {
       probe.cubeTexture.resetRefreshCounter();
       scene.executeWhenReady(() => probe.cubeTexture.resetRefreshCounter());
       scene.environmentIntensity = intensity;
+    },
+    setFocus(distance) {
+      if (IS_MOBILE) return;
+      if (distance === null) {
+        if (pipeline.depthOfFieldEnabled) pipeline.depthOfFieldEnabled = false;
+        return;
+      }
+      if (!pipeline.depthOfFieldEnabled) pipeline.depthOfFieldEnabled = true;
+      // Babylon's lens model works in millimetres; a 85 mm lens at f/4 gives a cinematic background blur.
+      pipeline.depthOfField.focalLength = 85;
+      pipeline.depthOfField.fStop = 4;
+      pipeline.depthOfField.focusDistance = distance * 1000;
     },
     registerShadows(meshes) {
       const map = shadows.getShadowMap()!;
