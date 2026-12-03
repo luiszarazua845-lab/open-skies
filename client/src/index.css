@@ -97,22 +97,24 @@ button { font: inherit; }
 .control-hint span { padding: 6px 8px; border: 1px solid rgba(133,166,173,.26); color: #d2e2e3; }
 
 .touch-controls { position: absolute; inset: 0; display: none; pointer-events: none; }
-.dpad { position: absolute; left: max(20px, env(safe-area-inset-left)); bottom: max(18px, env(safe-area-inset-bottom)); width: 142px; height: 142px; }
-.dpad button, .action-pad button { pointer-events: auto; position: absolute; display: grid; place-items: center; border: 1px solid rgba(53,231,239,.45); background: rgba(3,17,27,.62); color: var(--cyan); backdrop-filter: blur(8px); touch-action: none; transition: transform 120ms, background 120ms; }
-.dpad button:active, .action-pad button:active { transform: scale(.92); background: rgba(30,108,116,.65); }
-.dpad button { width: 46px; height: 46px; border-radius: 11px; }
-.dpad [data-hold="up"] { top: 0; left: 48px; }
-.dpad [data-hold="left"] { top: 48px; left: 0; }
-.dpad [data-hold="right"] { top: 48px; right: 0; }
-.dpad [data-hold="down"] { bottom: 0; left: 48px; }
-.action-pad { position: absolute; right: max(22px, env(safe-area-inset-right)); bottom: max(20px, env(safe-area-inset-bottom)); width: 198px; height: 146px; }
-.action-pad button { width: 68px; height: 68px; border-radius: 50%; }
-.action-pad button span, .action-pad button b { display: block; }
-.action-pad button span { font-size: 18px; line-height: 1; }
-.action-pad button b { margin-top: 4px; font: 600 7px/1 var(--mono); letter-spacing: .1em; }
-.action-pad .primary-action { right: 0; bottom: 18px; border-color: var(--amber); color: var(--amber); }
-.action-pad .secondary-action { left: 50px; top: 0; }
-.action-pad .fire-action { left: 0; bottom: 0; }
+/* Floating thumbstick: the whole lower-left of the screen is the stick. */
+.stick-zone { position: absolute; left: 0; bottom: 0; width: 46%; height: 62%; pointer-events: auto; touch-action: none; }
+.stick-base { --size: clamp(118px, 17vmin, 170px); position: absolute; left: calc(max(22px, env(safe-area-inset-left)) + var(--size) / 2); top: calc(100% - max(22px, env(safe-area-inset-bottom)) - var(--size) / 2); width: var(--size); height: var(--size); margin: calc(var(--size) / -2) 0 0 calc(var(--size) / -2); border-radius: 50%; border: 1.5px solid rgba(53,231,239,.32); background: radial-gradient(circle, rgba(3,17,27,.35), rgba(3,17,27,.55)); backdrop-filter: blur(6px); opacity: .55; transition: opacity 160ms; }
+.stick-base.is-active { opacity: 1; transition: none; }
+.stick-knob { position: absolute; left: 50%; top: 50%; width: 44%; height: 44%; margin: -22% 0 0 -22%; border-radius: 50%; background: radial-gradient(circle at 40% 35%, rgba(120,245,250,.9), rgba(30,150,160,.85)); box-shadow: 0 0 18px rgba(53,231,239,.45); }
+.stick-hint { position: absolute; left: max(22px, env(safe-area-inset-left)); bottom: calc(max(22px, env(safe-area-inset-bottom)) + clamp(126px, 18vmin, 180px)); color: rgba(141,178,184,.75); font: 500 8px/1 var(--mono); letter-spacing: .14em; pointer-events: none; }
+.action-pad { position: absolute; right: max(18px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom)); width: clamp(200px, 27vmin, 290px); height: clamp(170px, 24vmin, 250px); pointer-events: none; }
+.action-pad button { pointer-events: auto; position: absolute; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 0; gap: 3px; border-radius: 50%; border: 1.5px solid rgba(53,231,239,.45); background: rgba(3,17,27,.6); color: var(--cyan); backdrop-filter: blur(8px); touch-action: none; transition: transform 110ms, background 110ms, box-shadow 200ms; -webkit-tap-highlight-color: transparent; }
+.action-pad button.is-pressed { transform: scale(.9); background: rgba(30,108,116,.7); }
+.action-pad button b { font: 600 clamp(9px, 1.25vmin, 12px)/1 var(--mono); letter-spacing: .1em; }
+.action-pad button span { font-size: clamp(18px, 2.6vmin, 26px); line-height: 1; }
+/* The big context button: its label is whatever you can do right now. */
+.act-btn { right: 0; bottom: 0; width: clamp(92px, 13vmin, 128px); height: clamp(92px, 13vmin, 128px); border-color: var(--amber) !important; color: var(--amber) !important; }
+.act-btn b { font-size: clamp(11px, 1.6vmin, 15px) !important; white-space: nowrap; }
+.act-btn.is-ready { background: rgba(70,36,10,.72) !important; box-shadow: 0 0 0 0 rgba(255,157,77,.6); animation: act-pulse 1.2s ease-out infinite; }
+.fire-btn { right: clamp(104px, 14.5vmin, 142px); bottom: 0; width: clamp(78px, 11vmin, 108px); height: clamp(78px, 11vmin, 108px); border-color: rgba(255,120,100,.6) !important; color: #ff9a86 !important; }
+.aux-btn { right: clamp(30px, 4vmin, 40px); bottom: clamp(108px, 15vmin, 146px); width: clamp(58px, 8vmin, 78px); height: clamp(58px, 8vmin, 78px); }
+@keyframes act-pulse { 0% { box-shadow: 0 0 0 0 rgba(255,157,77,.55); } 100% { box-shadow: 0 0 0 22px rgba(255,157,77,0); } }
 .rotate-notice { display: none; }
 
 .completion-screen { position: absolute; inset: 0; display: grid; place-content: center; overflow-y: auto; padding: 24px; text-align: center; pointer-events: auto; background: radial-gradient(circle at 50% 48%,rgba(18,110,123,.18),rgba(2,8,14,.93) 56%), url('/media/nebula_5a41fef8.jpg') center/cover; }
@@ -139,7 +141,8 @@ button { font: inherit; }
 .conquest-score span:last-child b { color: #ff6a58; }
 .conquest-score i { width: 26px; height: 1px; background: var(--line); }
 .conquest-pips { display: flex; gap: clamp(6px, 1.4vw, 14px); }
-.pip { --p: 0; display: grid; justify-items: center; gap: 5px; width: clamp(40px, 7vw, 66px); }
+.pip { --p: 0; display: grid; justify-items: center; gap: 5px; width: clamp(40px, 7vw, 66px); padding: 6px 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; pointer-events: auto; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.pip:active i { transform: scale(.85); }
 .pip i { position: relative; width: 17px; height: 17px; border-radius: 50%; border: 1.5px solid rgba(137,167,174,.5); background: rgba(3,12,18,.7); }
 .pip b { color: #6f8d94; font: 500 7px/1 var(--mono); letter-spacing: .08em; white-space: nowrap; }
 .pip[data-owner="player"] i { border-color: var(--cyan); background: radial-gradient(circle, var(--cyan) 0 38%, rgba(53,231,239,.18) 40%); box-shadow: 0 0 12px rgba(53,231,239,.6); }
@@ -193,6 +196,20 @@ button { font: inherit; }
 
 @keyframes caption-in { from { opacity: 0; letter-spacing: .6em; } to { opacity: 1; letter-spacing: .3em; } }
 
+/* Touch devices: keep the centre of the screen clear for the game. */
+@media (pointer: coarse) {
+  .mission-card { width: min(250px, 34vw) !important; padding: 10px 12px 11px !important; }
+  .mission-card h2 { font-size: clamp(16px, 2.6vw, 22px) !important; margin: 6px 0 4px !important; }
+  .mission-card p { display: none !important; }
+  .mission-status { margin-top: 6px !important; padding-top: 6px !important; }
+  .mission-message { min-width: 0 !important; max-width: 60vw; padding: 9px 16px !important; font-size: 11px !important; top: 34% !important; }
+  .dialogue { left: 50% !important; bottom: auto !important; top: 52% !important; width: min(440px, 46vw) !important; padding: 9px 12px !important; }
+  .dialogue p { font-size: 11px !important; line-height: 1.4 !important; }
+  .proximity { bottom: max(18px, env(safe-area-inset-bottom)) !important; max-width: 40vw; white-space: normal; text-align: center; line-height: 1.4; }
+  .compass { display: none !important; }
+  .stick-hint { display: none; }
+}
+
 @keyframes launch-in { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: translateY(0); } }
 
 @media (pointer: coarse), (max-width: 900px) {
@@ -214,7 +231,9 @@ button { font: inherit; }
   .conquest { top: max(62px, calc(env(safe-area-inset-top) + 40px)); left: max(14px, env(safe-area-inset-left)); transform: none; width: auto; max-width: 46vw; justify-items: start; gap: 6px; }
   .pip { width: auto; }
   .pip b { display: none; }
-  .pip i { width: 14px; height: 14px; }
+  .pip i { width: 20px; height: 20px; }
+  .conquest-pips { gap: 4px; }
+  .pip { padding: 6px 4px; }
   .conquest-pips { gap: 7px; }
   .conquest-score { font-size: 8px; gap: 6px; }
   .conquest-score i { width: 10px; }
@@ -240,13 +259,6 @@ button { font: inherit; }
   .flight-brief strong { font-size: 28px; }
   .mission-card { top: 60px; width: 285px; }
   .mission-card p { display: none; }
-  .dpad { width: 120px; height: 120px; bottom: 12px; }
-  .dpad button { width: 40px; height: 40px; }
-  .dpad [data-hold="up"] { left: 40px; }
-  .dpad [data-hold="left"], .dpad [data-hold="right"] { top: 40px; }
-  .dpad [data-hold="down"] { left: 40px; }
-  .action-pad { width: 176px; height: 120px; bottom: 10px; }
-  .action-pad button { width: 58px; height: 58px; }
   .proximity { bottom: 54px; }
 }
 
@@ -262,8 +274,6 @@ button { font: inherit; }
   .compass { display: none; }
   .hull-readout { position: absolute; top: 38px; right: 0; }
   .proximity { bottom: 190px; width: 76vw; text-align: center; }
-  .action-pad { bottom: max(26px, env(safe-area-inset-bottom)); }
-  .dpad { bottom: max(26px, env(safe-area-inset-bottom)); }
   .rotate-notice { display: block; position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); color: rgba(141,178,184,.66); font: 500 7px/1 var(--mono); letter-spacing: .12em; }
 }
 

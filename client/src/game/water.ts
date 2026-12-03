@@ -50,9 +50,11 @@ void main() {
   float lod = 1.0 / (1.0 + dist * 0.035);
   vec2 p = vPos.xz;
   vec2 d = vec2(0.0);
-  d += wave(p, normalize(vec2(1.0, 0.35)), 0.22, 0.8, 0.32 * choppy, time);
-  d += wave(p, normalize(vec2(-0.6, 1.0)), 0.37, 1.1, 0.2 * choppy, time);
-  d += wave(p, normalize(vec2(0.4, -0.9)), 0.61, 1.5, 0.12 * choppy, time);
+  // Far away, waves smaller than a pixel would alias into stripes; the sea there reads as a calm sheen.
+  float far = 1.0 / (1.0 + dist * 0.012);
+  d += wave(p, normalize(vec2(1.0, 0.35)), 0.22, 0.8, 0.32 * choppy * far, time);
+  d += wave(p, normalize(vec2(-0.6, 1.0)), 0.37, 1.1, 0.2 * choppy * far, time);
+  d += wave(p, normalize(vec2(0.4, -0.9)), 0.61, 1.5, 0.12 * choppy * far, time);
   d += wave(p, normalize(vec2(-1.0, -0.2)), 0.93, 1.9, 0.07 * choppy * lod, time);
   d += wave(p, normalize(vec2(0.8, 0.7)), 1.7, 2.6, 0.045 * choppy * lod, time);
   d += wave(p, normalize(vec2(-0.3, 0.95)), 2.9, 3.3, 0.03 * choppy * lod, time);

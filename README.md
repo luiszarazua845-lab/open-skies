@@ -11,7 +11,7 @@ Privacy policy: [PRIVACY.md](PRIVACY.md). Asset licenses: [LICENSES.md](LICENSES
 
 ## The game
 
-Win by conquering **four of the six worlds** before the Vorthak fleet claims four.
+Win by conquering **five of the eight worlds** before the Vorthak fleet claims five.
 
 | World | Features | How you take it |
 | --- | --- | --- |
@@ -20,6 +20,8 @@ Win by conquering **four of the six worlds** before the Vorthak fleet claims fou
 | **55TGHT5-B** | Dusky basin | Destroy six hostile creatures |
 | **Thalassa** | **Ocean world.** The friendly **Lumen** civilization: towers, domes, skyways, hover traffic, an Envoy | Find three resonance cores and offer them to the Envoy |
 | **Nereid** | **Ice moon with open water leads** | Plant three relay beacons, then hold them against a Vorthak raiding party |
+| **Verdance** | **Living ocean world**: forests, meadows, herds of browsers and runners, gliders, whales | Scan three native species |
+| **Pelagia** | **Tropical ocean world**: an atoll, a coral lagoon, sea turtles, frigatebirds, whales | Recover three pearls from the tide pools |
 | **Kyros** | Volcanic homeworld of the hostile **Vorthak**: fortress, turrets, a shipyard building a warship | Destroy the three reactors that power the forge |
 
 **The rival fleet.** The Vorthak start with Kyros and keep playing while you are on a planet. Their flagship flies to a
@@ -31,7 +33,15 @@ they hold. Conquering Kyros stops the shipyard. A world you conquer by landing i
 with plasma and a hull-temperature readout, a burst through the clouds, a glide to the surface, flare, landing gear
 and a dusty touchdown, then the cargo ramp opens. Takeoff plays in reverse. Tap or press E / Space to skip.
 
-**Controls:** WASD / arrows move, **E** interact, **Space** fire (auto-aims), **P** boost / scan. Touch controls appear on phones.
+**Touch controls (iPhone, iPad, Android tablets):**
+- **Drag anywhere on the left half** to move: a thumbstick appears under your thumb, and pushing further moves faster.
+- **Tap a planet**, or its dot at the top, and the autopilot flies you there.
+- **Tap the ground** to walk to that spot. A glowing arrow at your feet points to the next objective.
+- **The big orange button** always shows what you can do right now (LAND, SCAN, BOARD…) and pulses when an action is available.
+- **Hold FIRE** to keep shooting (it auto-aims). The small button is BOOST in space and SCAN on the ground.
+- In the iOS and Android apps, the phone vibrates for hits, landings and conquests.
+
+Keyboard (desktop testing): WASD / arrows move, **E** interact, **Space** fire, **P** boost / scan, click a planet or the ground to travel.
 
 ## Code map
 

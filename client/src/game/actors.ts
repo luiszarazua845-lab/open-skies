@@ -426,3 +426,31 @@ export function createBeaconGhost(scene: Scene, marker: TransformNode, index: nu
   post.parent = marker;
   post.material = material(scene, `beacon-ghost-mat-${index}`, color.scale(0.35), color.scale(0.9), 0.4);
 }
+
+/** Giant clam in a tide pool, holding a luminous pearl. */
+export function createPearlClam(scene: Scene, parent: TransformNode, position: Vector3, index: number) {
+  const node = new TransformNode(`pearl-clam-${index}`, scene);
+  node.position = position.clone();
+  node.parent = parent;
+  const shell = material(scene, "clam-shell", Color3.FromHexString("#d9cfc0"), undefined, 1, { roughness: 0.4, clearCoat: 0.6 });
+  const lip = material(scene, "clam-lip", Color3.FromHexString("#5fb7b0"), new Color3(0.05, 0.25, 0.25), 1, { roughness: 0.3 });
+  for (const side of [-1, 1]) {
+    const half = MeshBuilder.CreateSphere("clam-half", { diameter: 1.1, segments: 16, slice: 0.5 }, scene);
+    half.scaling.set(1, 0.45, 0.8);
+    half.rotation.x = side > 0 ? -0.45 : Math.PI;
+    half.position.set(0, 0.22, side * 0.05);
+    half.parent = node;
+    half.material = side > 0 ? shell : lip;
+  }
+  const pearl = MeshBuilder.CreateSphere("pearl", { diameter: 0.3, segments: 16 }, scene);
+  pearl.position.set(0, 0.32, 0.05);
+  pearl.parent = node;
+  pearl.material = material(scene, "pearl-mat", new Color3(0.95, 0.92, 1), new Color3(0.9, 1.4, 1.6), 1, { metallic: 0.2, roughness: 0.08, clearCoat: 1 });
+  noShadow(pearl);
+  const glow = new PointLight("pearl-light", new Vector3(0, 0.6, 0), scene);
+  glow.diffuse = new Color3(0.6, 1, 1);
+  glow.intensity = 6;
+  glow.range = 5;
+  glow.parent = node;
+  return node;
+}

@@ -37,19 +37,19 @@ export type SimEvent =
 
 export const TUNING = {
   /** Seconds one flagship needs to claim a free world. Raiders count 0.7. */
-  claimSeconds: 140,
-  flagshipDepartDelay: 50,
-  raiderBuildSeconds: 75,
+  claimSeconds: 230,
+  flagshipDepartDelay: 70,
+  raiderBuildSeconds: 120,
   maxRaiders: 2,
   flagshipRespawnSeconds: 45,
   /** Player this close to a world (beyond its radius) blocks claims and frees rival worlds. */
-  contestRange: 9,
+  contestRange: 11,
   liberateSeconds: 12,
   flagshipHealth: 30,
   raiderHealth: 8,
-  flagshipSpeed: 6.2,
-  raiderSpeed: 7.4,
-  huntRange: 15,
+  flagshipSpeed: 14,
+  raiderSpeed: 17,
+  huntRange: 20,
   starAvoidRadius: 11,
 };
 

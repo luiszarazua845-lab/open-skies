@@ -333,3 +333,45 @@ export function createSparks(scene: Scene, emitter: import("@babylonjs/core/Mesh
   return system;
 }
 
+
+/** Water splash: a crown of droplets and a puff of spray. */
+export function splash(scene: Scene, position: Vector3, size = 1) {
+  const tex = fxTextures(scene);
+  const drops = trackSystem(new ParticleSystem("splash-drops", 120, scene));
+  drops.particleTexture = tex.spark;
+  drops.emitter = position.clone();
+  drops.particleEmitterType = new CylinderParticleEmitter(0.6 * size, 0.1, 0, 0.25);
+  drops.minLifeTime = 0.6;
+  drops.maxLifeTime = 1.4;
+  drops.minEmitPower = 3 * size;
+  drops.maxEmitPower = 7 * size;
+  drops.minSize = 0.1 * size;
+  drops.maxSize = 0.28 * size;
+  drops.addColorGradient(0, new Color4(0.95, 0.98, 1, 0.95));
+  drops.addColorGradient(1, new Color4(0.85, 0.92, 0.95, 0));
+  drops.gravity = new Vector3(0, -9, 0);
+  drops.blendMode = ParticleSystem.BLENDMODE_STANDARD;
+  drops.manualEmitCount = 110;
+  drops.targetStopDuration = 0.25;
+  drops.disposeOnStop = true;
+  drops.start();
+  const mist = trackSystem(new ParticleSystem("splash-mist", 40, scene));
+  mist.particleTexture = tex.puff;
+  mist.emitter = position.clone();
+  mist.particleEmitterType = new SphereParticleEmitter(0.8 * size, 1);
+  mist.minLifeTime = 1.2;
+  mist.maxLifeTime = 2.4;
+  mist.minEmitPower = 0.5;
+  mist.maxEmitPower = 1.6 * size;
+  mist.minSize = 1.5 * size;
+  mist.maxSize = 3.5 * size;
+  mist.addColorGradient(0, new Color4(1, 1, 1, 0.5));
+  mist.addColorGradient(1, new Color4(1, 1, 1, 0));
+  mist.addSizeGradient(0, 0.5);
+  mist.addSizeGradient(1, 1.8);
+  mist.blendMode = ParticleSystem.BLENDMODE_STANDARD;
+  mist.manualEmitCount = 30;
+  mist.targetStopDuration = 0.25;
+  mist.disposeOnStop = true;
+  mist.start();
+}

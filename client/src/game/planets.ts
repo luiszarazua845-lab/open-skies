@@ -58,6 +58,58 @@ function surface(id: DestinationId, x: number, y: number, z: number, out: Px) {
       out.cloud = smoothstep(0.52, 0.76, fbm(x * 3 + 40, z * 3 + y * 4, 6, 23)) * 0.95;
       return;
     }
+    case "verdance": {
+      // A living world: half ocean, continents of forest, savanna and mountains, white cloud bands.
+      const continent = fbm(x * 1.5 + 21, z * 1.5 + y * 1.4 - 5, 6, 41);
+      const detail = fbm(x * 7 + 3, z * 7 + y * 6, 4, 8);
+      const land = continent + (detail - 0.5) * 0.1 > 0.5;
+      if (land) {
+        const height = (continent - 0.5) * 4 + detail * 0.3;
+        const forest = smoothstep(0.35, 0.65, fbm(x * 3.5 + 7, z * 3.5 - y * 2, 4, 13)) * (1 - smoothstep(0.75, 0.92, lat));
+        const savanna = smoothstep(0.15, 0.45, 1 - Math.abs(lat - 0.3) * 3.2) * (1 - forest);
+        out.r = mix(mix(70, 32, forest), 150, savanna * 0.7) + detail * 18;
+        out.g = mix(mix(112, 74, forest), 138, savanna * 0.7) + detail * 18;
+        out.b = mix(mix(52, 34, forest), 78, savanna * 0.7) + detail * 10;
+        const peak = smoothstep(0.6, 0.85, height);
+        out.r = mix(out.r, 120, peak);
+        out.g = mix(out.g, 112, peak);
+        out.b = mix(out.b, 104, peak);
+        const snow = smoothstep(0.82, 0.95, height + lat * 0.4);
+        out.r = mix(out.r, 236, snow);
+        out.g = mix(out.g, 240, snow);
+        out.b = mix(out.b, 244, snow);
+      } else {
+        const depth = smoothstep(0.5, 0.25, continent);
+        out.r = 6 + (1 - depth) * 30;
+        out.g = 40 + (1 - depth) * 70;
+        out.b = 80 + (1 - depth) * 70;
+      }
+      const ice = smoothstep(0.95, 0.99, lat + (detail - 0.5) * 0.05);
+      out.r = mix(out.r, 232, ice);
+      out.g = mix(out.g, 238, ice);
+      out.b = mix(out.b, 244, ice);
+      out.cloud = smoothstep(0.5, 0.78, fbm(x * 3.1 + 60, z * 3.1 + y * 4.5, 6, 37)) * 0.95;
+      return;
+    }
+    case "pelagia": {
+      // Nearly all ocean: turquoise shallow banks, coral atolls, a few green islands.
+      const bank = fbm(x * 2.2 + 11, z * 2.2 + y * 2 - 4, 6, 57);
+      const detail = fbm(x * 9 + 1, z * 9 + y * 8, 3, 3);
+      const island = bank + (detail - 0.5) * 0.08 > 0.7;
+      if (island) {
+        const green = smoothstep(0.72, 0.78, bank);
+        out.r = mix(222, 74, green);
+        out.g = mix(206, 128, green);
+        out.b = mix(160, 64, green);
+      } else {
+        const shallow = smoothstep(0.5, 0.7, bank);
+        out.r = mix(8, 40, shallow) + detail * 6;
+        out.g = mix(52, 190, shallow) + detail * 10;
+        out.b = mix(96, 196, shallow) + detail * 10;
+      }
+      out.cloud = smoothstep(0.55, 0.8, fbm(x * 4 + 13, z * 4 + y * 3, 6, 71)) * 0.9;
+      return;
+    }
     case "kyros": {
       const crack = ridged(x * 3.2 + 4, z * 3.2 + y * 3, 5, 31);
       const fine = ridged(x * 9, z * 9 + y * 8, 4, 8);

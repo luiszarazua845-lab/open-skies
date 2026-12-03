@@ -1,3 +1,5 @@
+// Side-effect import: enables scene.pick (tap a planet to fly, tap the ground to walk).
+import "@babylonjs/core/Culling/ray";
 import type { Engine } from "@babylonjs/core/Engines/engine";
 import { ArcRotateCamera } from "@babylonjs/core/Cameras/arcRotateCamera";
 import { GlowLayer } from "@babylonjs/core/Layers/glowLayer";
@@ -13,7 +15,7 @@ import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
 import { Scene } from "@babylonjs/core/scene";
 import {
   AMBER, CORAL, CYAN, animateExplorer, createAlien, createBeaconGhost, createBraceGhost, createBuiltBeacon, createBuiltBrace, createDriveCell, createExplorer,
-  createResonanceCore, material,
+  createPearlClam, createResonanceCore, material,
 } from "./actors";
 import { AudioManager } from "./AudioManager";
 import { createFlag, createTrooper, type Flag, type Obstacle, type Person } from "./civ";
@@ -21,7 +23,8 @@ import { Conquest, TUNING, type SimEvent, type SimShip } from "./conquest";
 import { createDust, disposeAllSystems, explode, createSparks, type Dust } from "./fx";
 import { assets } from "./assets";
 import { DESTINATIONS, DESTINATION_BY_ID, FACTIONS, WIN_WORLDS, type Destination, type DestinationId } from "./gameData";
-import { InputManager } from "./InputManager";
+import { IS_TOUCH, InputManager } from "./InputManager";
+import { haptic } from "./haptics";
 import { planetMaps } from "./planets";
 import { planetHaloMaterial, planetSurfaceMaterial, type PlanetSurface } from "./planetShader";
 import { atmosphereMaterial, createRenderRig, nebulaTexture, noShadow, pbr, unlit, type RenderRig } from "./realism";
@@ -50,6 +53,7 @@ type UiRefs = {
   prompt: HTMLElement;
   message: HTMLElement;
   actionPrimary: HTMLElement;
+  act: HTMLElement;
   actionSecondary: HTMLElement;
   compass: HTMLElement;
   scoreYou: HTMLElement;
@@ -205,8 +209,8 @@ function createHud(): UiRefs {
       <aside class="flight-brief">
         <span class="brief-index">OS–27</span>
         <p>CONQUEST DIRECTIVE</p>
-        <strong>CLAIM 4<br/>OF 6 WORLDS</strong>
-        <small>The Vorthak hold Kyros and are building warships. Reach four worlds first.</small>
+        <strong>CLAIM ${WIN_WORLDS}<br/>OF ${DESTINATIONS.length} WORLDS</strong>
+        <small>The Vorthak hold Kyros and are building warships. Reach ${WIN_WORLDS} worlds first.</small>
       </aside>
     </section>
     <section class="game-hud is-hidden" data-ui="hud">
@@ -231,16 +235,14 @@ function createHud(): UiRefs {
       <div class="dialogue" data-ui="dialogue"><b data-ui="dialogue-name"></b><p data-ui="dialogue-text"></p></div>
       <div class="control-hint"><span>WASD / ARROWS</span><b>MOVE</b><span>E</span><b>INTERACT</b><span>SPACE</span><b>FIRE</b><span>P</span><b>BOOST</b></div>
       <div class="touch-controls" aria-label="Touch game controls">
-        <div class="dpad">
-          <button type="button" data-hold="up" aria-label="Move up">▲</button>
-          <button type="button" data-hold="left" aria-label="Move left">◀</button>
-          <button type="button" data-hold="right" aria-label="Move right">▶</button>
-          <button type="button" data-hold="down" aria-label="Move down">▼</button>
+        <div class="stick-zone" data-stick aria-label="Move: drag anywhere on the left side">
+          <div class="stick-base"><i class="stick-knob"></i></div>
+          <span class="stick-hint">DRAG TO MOVE · TAP TO GO THERE</span>
         </div>
         <div class="action-pad">
-          <button type="button" class="secondary-action" data-tap="pulse" aria-label="Boost or scan"><span>△</span><b data-ui="action-secondary">BOOST</b></button>
-          <button type="button" class="primary-action" data-tap="interact" aria-label="Primary action"><span>○</span><b data-ui="action-primary">LAND</b></button>
-          <button type="button" class="fire-action" data-tap="fire" aria-label="Fire"><span>✦</span><b>FIRE</b></button>
+          <button type="button" class="aux-btn" data-tap="pulse" aria-label="Boost or scan"><b data-ui="action-secondary">BOOST</b></button>
+          <button type="button" class="fire-btn" data-hold="fire" aria-label="Hold to fire"><span>✦</span><b>FIRE</b></button>
+          <button type="button" class="act-btn" data-tap="interact" data-ui="act" aria-label="Action"><b data-ui="action-primary">LAND</b></button>
         </div>
       </div>
       <div class="hurt" data-ui="hurt"></div>
@@ -283,6 +285,7 @@ function createHud(): UiRefs {
     prompt: find("prompt"),
     message: find("message"),
     actionPrimary: find("action-primary"),
+    act: find("act"),
     actionSecondary: find("action-secondary"),
     compass: find("compass"),
     scoreYou: find("score-you"),
@@ -313,6 +316,8 @@ const ATMOSPHERE_TINT: Record<DestinationId, [number, number, number]> = {
   thalassa: [0.35, 0.6, 1.25],
   nereid: [0.6, 0.8, 1.1],
   kyros: [1.3, 0.42, 0.15],
+  verdance: [0.35, 0.62, 1.25],
+  pelagia: [0.3, 0.75, 1.25],
 };
 
 const CAPTIONS: Record<"orbit" | "orbit-airless" | "ground" | "takeoff", Array<[number, string]>> = {
@@ -380,6 +385,10 @@ class GameWorld {
   private orbitSurface: PlanetSurface | null = null;
   private orbitCloudDrift = 0;
   private walkPhase = 0;
+  private autopilot: DestinationId | null = null;
+  private walkTarget: Vector3 | null = null;
+  private walkMarker: Mesh | null = null;
+  private guide: Mesh | null = null;
   private walkBlend = 0;
 
   constructor(scene: Scene, canvas: HTMLCanvasElement, camera: ArcRotateCamera, render: RenderRig, ambient: HemisphericLight) {
@@ -393,6 +402,7 @@ class GameWorld {
     this.audio = new AudioManager();
     this.ui = createHud();
     this.input.bindControls(this.ui.root);
+    this.input.bindWorldTaps(canvas);
     this.demo = this.params.has("demo");
     this.buildPips();
 
@@ -538,6 +548,10 @@ class GameWorld {
     this.scene.fogMode = Scene.FOGMODE_NONE;
     this.audio.setRumble(0);
     this.render.setFocus(null);
+    this.walkTarget = null;
+    this.walkMarker = null;
+    this.guide = null;
+    this.input.clearWorldTaps();
   }
 
   private setLighting(preset: LightPreset) {
@@ -562,7 +576,7 @@ class GameWorld {
   private setCameraLimits(cinematic: boolean) {
     this.camera.lowerRadiusLimit = cinematic ? null : 10;
     this.camera.upperRadiusLimit = cinematic ? null : 40;
-    this.camera.fov = cinematic ? 0.78 : 0.7;
+    this.camera.fov = cinematic ? 1.2 : 1.1;
   }
 
   private aimCamera(position: Vector3, target: Vector3) {
@@ -586,8 +600,16 @@ class GameWorld {
 
   private buildPips() {
     this.ui.pips.innerHTML = DESTINATIONS.map(
-      (d) => `<span class="pip" data-world="${d.id}" data-owner="none" style="--p:0"><i></i><b>${d.name}</b></span>`,
+      (d) => `<button type="button" class="pip" data-world="${d.id}" data-owner="none" style="--p:0" aria-label="Fly to ${d.name}"><i></i><b>${d.name}</b></button>`,
     ).join("");
+    this.ui.pips.querySelectorAll<HTMLElement>(".pip").forEach((pip) => {
+      const go = (event: Event) => {
+        event.preventDefault();
+        this.engageAutopilot(pip.dataset.world as DestinationId);
+      };
+      pip.addEventListener("pointerdown", go);
+      this.uiRemovers.push(() => pip.removeEventListener("pointerdown", go));
+    });
   }
 
   private refreshScoreboard() {
@@ -625,13 +647,24 @@ class GameWorld {
     if (this.surface) this.surface.dialogueTimer = seconds;
   }
 
+  /**
+   * Prompts are written as "E / VERB THING" (keyboard). On touch screens the big action button takes
+   * over: it shows the verb and pulses, and the prompt just says what will happen.
+   */
   private setPrompt(text: string | null) {
-    if (text) {
-      this.ui.prompt.textContent = text;
-      this.ui.prompt.classList.add("is-visible");
-    } else {
+    const action = text?.startsWith("E / ") ? text.slice(4) : null;
+    const defaultLabel = this.mode === "space" ? "LAND" : "ACT";
+    const verb = action ? action.split(/[ ·]/)[0] : defaultLabel;
+    if (this.ui.actionPrimary.textContent !== verb) this.ui.actionPrimary.textContent = verb;
+    this.ui.act.classList.toggle("is-ready", !!action);
+    if (!text) {
       this.ui.prompt.classList.remove("is-visible");
+      return;
     }
+    let shown = text;
+    if (IS_TOUCH) shown = action ? `TAP ${verb} · ${action.slice(verb.length).replace(/^[ ·]+/, "") || verb}` : text.replace("SPACE / FIRE", "HOLD FIRE");
+    if (this.ui.prompt.textContent !== shown) this.ui.prompt.textContent = shown;
+    this.ui.prompt.classList.add("is-visible");
   }
 
   private hurtFlash(amount = 0.55) {
@@ -649,7 +682,7 @@ class GameWorld {
     if (this.mode === "space") {
       this.ui.missionTag.textContent = "CONQUEST";
       this.ui.missionTitle.textContent = "CLAIM THE SYSTEM";
-      this.ui.objective.textContent = `Land on a world to conquer it. Hold orbit beside a world to block a Vorthak claim. First to ${WIN_WORLDS} of 6 wins.`;
+      this.ui.objective.textContent = `Land on a world to conquer it. Hold orbit beside a world to block a Vorthak claim. First to ${WIN_WORLDS} of ${DESTINATIONS.length} wins.`;
     } else if (dest) {
       this.ui.missionTag.textContent = dest.missionTag;
       this.ui.missionTitle.textContent = dest.missionTitle;
@@ -737,8 +770,8 @@ class GameWorld {
     this.lastLocation = "WANDERLIGHT SYSTEM";
     this.camera.alpha = -Math.PI / 2;
     this.camera.beta = 0.94;
-    this.camera.radius = 31;
-    this.setLighting({ sun: 0, ambient: 0.16, ambientColor: "#9fb7d6", env: 0.7 });
+    this.camera.radius = 38;
+    this.setLighting({ sun: 0, ambient: 0.32, ambientColor: "#9fb7d6", env: 0.8 });
 
     const sky = MeshBuilder.CreateSphere("milky-way", { diameter: 600, segments: 32, sideOrientation: Mesh.BACKSIDE }, this.scene);
     sky.material = texturedSky(this.scene, "milky-way-mat", 0.22);
@@ -761,14 +794,16 @@ class GameWorld {
     noShadow(corona);
     const starLight = new PointLight("star-light", Vector3.Zero(), this.scene);
     starLight.diffuse = Color3.FromHexString("#ffe2bf");
-    starLight.intensity = 2600;
-    starLight.falloffType = Light.FALLOFF_PHYSICAL;
+    // The worlds are spread far apart now; a gentle falloff keeps distant ships readable.
+    starLight.intensity = 3.2;
+    starLight.range = 600;
+    starLight.falloffType = Light.FALLOFF_STANDARD;
     starLight.parent = this.root;
 
     const dustMat = unlit(this.scene, "star-dust-mat", new Color3(1.6, 1.7, 1.9));
-    for (let i = 0; i < 90; i += 1) {
+    for (let i = 0; i < 220; i += 1) {
       const angle = i * 2.39996;
-      const radius = 16 + ((i * 17) % 34);
+      const radius = 16 + ((i * 37) % 100);
       const dust = MeshBuilder.CreateSphere(`star-dust-${i}`, { diameter: i % 7 === 0 ? 0.08 : 0.04, segments: 3 }, this.scene);
       dust.position.set(Math.cos(angle) * radius, ((i * 13) % 9) - 4, Math.sin(angle) * radius);
       dust.parent = this.root;
@@ -911,6 +946,7 @@ class GameWorld {
     if (!this.player || this.fireCooldown > 0) return;
     this.fireCooldown = 0.22;
     this.audio.play("shot");
+    haptic("light");
     let aim = new Vector3(Math.sin(this.heading), 0, Math.cos(this.heading));
     let best = 24;
     for (const ship of this.conquest.ships) {
@@ -947,6 +983,7 @@ class GameWorld {
       } else if (alive && !p.friendly && this.invulnerable <= 0) {
         if (Math.hypot(this.player!.position.x - p.mesh.position.x, this.player!.position.z - p.mesh.position.z) < 1.5) {
           this.hull = Math.max(0, this.hull - p.damage);
+          haptic("heavy");
           this.hurtFlash(0.35);
           explode(this.scene, this.player!.position.add(new Vector3(0, 0.6, 0)), 0.3, new Color3(1, 0.4, 0.2));
           this.audio.play("impact");
@@ -1018,21 +1055,41 @@ class GameWorld {
     this.invulnerable = Math.max(0, this.invulnerable - delta);
     const axis = this.input.axis();
     const boosting = this.input.isHeld("boost") || this.boostTimer > 0;
-    const speed = boosting ? 14 : 8;
+    const speed = boosting ? 34 : 18;
     const desired = new Vector3(axis.x, 0, axis.y);
+    let throttle = Math.min(1, desired.length());
+    if (throttle > 0.02) this.autopilot = null;
+    // Autopilot (tap a world): fly to a parking orbit beside it and hold there.
+    if (throttle <= 0.02 && this.autopilot) {
+      const dest = DESTINATION_BY_ID[this.autopilot];
+      const from = this.player.position.subtract(dest.position);
+      from.y = 0;
+      if (from.lengthSquared() < 0.01) from.z = -1;
+      const park = dest.position.add(from.normalize().scale(dest.radius + 3));
+      const to = park.subtract(this.player.position);
+      to.y = 0;
+      const dist = to.length();
+      if (dist > 0.4) {
+        desired.copyFrom(to.normalize());
+        throttle = clamp(dist / 14, 0.15, 1);
+      } else {
+        this.autopilot = null;
+        haptic("medium");
+      }
+    }
     let turn = 0;
-    if (desired.lengthSquared() > 0) {
+    if (throttle > 0.02) {
       desired.normalize();
-      this.player.position.addInPlace(desired.scale(speed * delta));
+      this.player.position.addInPlace(desired.scale(speed * throttle * delta));
       const target = Math.atan2(desired.x, desired.z);
       turn = wrapAngle(target - this.heading);
       this.heading = wrapAngle(this.heading + turn * clamp(delta * 8, 0, 1));
     }
     this.player.rotation.y = this.heading;
     this.player.rotation.z = lerp(this.player.rotation.z, clamp(-turn * 0.45, -0.5, 0.5), clamp(delta * 6, 0, 1));
-    this.player.position.x = clamp(this.player.position.x, -37, 37);
-    this.player.position.z = clamp(this.player.position.z, -34, 34);
-    rig?.setThrottle(desired.lengthSquared() > 0 ? (boosting ? 1 : 0.6) : 0.12);
+    this.player.position.x = clamp(this.player.position.x, -105, 105);
+    this.player.position.z = clamp(this.player.position.z, -100, 100);
+    rig?.setThrottle(throttle > 0.02 ? (boosting ? 1 : 0.35 + 0.4 * throttle) : 0.12);
     rig?.update(this.time);
 
     if (this.input.consume("pulse")) {
@@ -1040,7 +1097,7 @@ class GameWorld {
       this.flash("VECTOR PULSE ENGAGED", 1.2);
     }
     this.boostTimer = Math.max(0, this.boostTimer - delta);
-    if (this.input.consume("fire") || (this.demo && this.params.get("demo") === "space" && this.params.has("shoot") && this.time % 0.4 < delta)) this.fireSpace();
+    if (this.input.consume("fire") || this.input.isHeld("fire") || (this.demo && this.params.get("demo") === "space" && this.params.has("shoot") && this.time % 0.4 < delta)) this.fireSpace();
 
     const starDistance = Math.hypot(this.player.position.x, this.player.position.z);
     if (starDistance < 7.2) {
@@ -1374,7 +1431,7 @@ class GameWorld {
     else if (t < 6.4) camPos = Vector3.Lerp(G1, G2, smooth(norm(3, 6.4, t)));
     else camPos = Vector3.Lerp(G2, G3, smooth(norm(6.4, 9.6, t)));
     const gameTarget = world.spawn.add(new Vector3(0, 0.7, 0));
-    const gamePos = gameTarget.add(new Vector3(0, 26 * Math.cos(world.cameraBeta), -26 * Math.sin(world.cameraBeta)));
+    const gamePos = gameTarget.add(new Vector3(0, 32 * Math.cos(world.cameraBeta), -32 * Math.sin(world.cameraBeta)));
     const toGame = smooth(norm(11.6, 13.0, t));
     const camFinal = Vector3.Lerp(camPos, gamePos, toGame);
     const targetFinal = Vector3.Lerp(lookAt, gameTarget, toGame);
@@ -1410,10 +1467,11 @@ class GameWorld {
     s.rig.setGear(1);
     s.rig.setHatch(1);
     s.dust.setRate(0);
+    haptic("heavy");
     s.explorer.setEnabled(true);
     s.explorer.position.copyFrom(s.world.spawn);
     this.setCameraLimits(false);
-    this.gameplayCamera(-Math.PI / 2, s.world.cameraBeta, 26);
+    this.gameplayCamera(-Math.PI / 2, s.world.cameraBeta, 32);
     this.camera.setTarget(s.world.spawn.add(new Vector3(0, 0.7, 0)));
     this.ui.hud.classList.remove("is-cinema");
     this.setFade(0);
@@ -1592,6 +1650,12 @@ class GameWorld {
       case "tribute":
         spots.forEach((spot, i) => this.collectibles.push(createResonanceCore(this.scene, this.root, spot, i)));
         break;
+      case "pearls":
+        spots.forEach((spot, i) => this.collectibles.push(createPearlClam(this.scene, this.root, spot, i)));
+        break;
+      case "survey":
+        this.surveyed = new Set();
+        break;
       case "braces":
         this.helmetLamp = true;
         spots.forEach((spot, i) => {
@@ -1644,6 +1708,7 @@ class GameWorld {
     const s = this.surface;
     if (!s || s.done) return;
     s.done = true;
+    haptic("success");
     this.conquest.conquerByPlayer(s.dest.id);
     this.raiseFlag();
     this.hull = 100;
@@ -1665,12 +1730,13 @@ class GameWorld {
 
   private handleFire(delta: number) {
     this.fireCooldown = Math.max(0, this.fireCooldown - delta);
-    const wants = this.input.consume("fire") || (this.demo && this.params.has("shoot") && this.time % 0.62 < delta);
+    const wants = this.input.consume("fire") || this.input.isHeld("fire") || (this.demo && this.params.has("shoot") && this.time % 0.62 < delta);
     if (!wants || this.fireCooldown > 0 || !this.player) return;
     const targets = this.hostiles.filter((h) => this.hostileAlive(h));
     if (targets.length === 0) return;
     this.fireCooldown = 0.28;
     this.audio.play("shot");
+    haptic("light");
     // Auto-aim picks the closest threat, but reactors in range take priority so the forge can always be attacked.
     const score = (h: Hostile) => Vector3.Distance(h.root.position, this.player!.position) - (h.kind === "reactor" ? 9 : 0);
     const nearest = [...targets].sort((a, b) => score(a) - score(b))[0];
@@ -1749,6 +1815,7 @@ class GameWorld {
   private damagePlayer(amount: number) {
     if (this.invulnerable > 0) return;
     this.playerHealth = Math.max(0, this.playerHealth - amount);
+    if (amount > 2) haptic("heavy");
     this.hurtFlash(clamp(0.25 + amount / 30, 0.25, 0.7));
     this.audio.play("impact");
     if (this.playerHealth <= 0 && this.player && this.surface) {
@@ -1833,17 +1900,31 @@ class GameWorld {
     if (!this.player || !this.surface) return;
     const axis = this.input.axis();
     const direction = new Vector3(axis.x, 0, axis.y);
-    const moving = direction.lengthSquared() > 0.02;
+    let pace = Math.min(1, direction.length());
+    if (pace > 0.05) this.walkTarget = null;
+    // Tap-to-walk: head for the tapped spot and stop there.
+    if (pace <= 0.05 && this.walkTarget) {
+      const to = this.walkTarget.subtract(this.player.position);
+      to.y = 0;
+      if (to.length() < 0.5) {
+        this.walkTarget = null;
+      } else {
+        direction.copyFrom(to);
+        pace = 1;
+      }
+    }
+    if (this.walkMarker) this.walkMarker.setEnabled(!!this.walkTarget);
+    const moving = pace > 0.05;
     // Low gravity on airless moons: a slower, loping stride.
     const lowG = this.surface.world.airless;
     if (moving) {
       direction.normalize();
-      this.player.position.addInPlace(direction.scale(5.4 * delta));
+      this.player.position.addInPlace(direction.scale(5.4 * pace * delta));
       // Turn smoothly instead of snapping to the new heading.
       const target = Math.atan2(direction.x, direction.z);
       this.player.rotation.y += wrapAngle(target - this.player.rotation.y) * clamp(delta * 12, 0, 1);
     }
-    this.walkBlend = lerp(this.walkBlend, moving ? 1 : 0, clamp(delta * 8, 0, 1));
+    this.walkBlend = lerp(this.walkBlend, moving ? pace : 0, clamp(delta * 8, 0, 1));
     this.walkPhase += delta * (lowG ? 6.5 : 9.5) * this.walkBlend;
     animateExplorer(this.player, this.walkPhase, this.walkBlend, lowG ? 0.4 : 1);
     const radius = Math.hypot(this.player.position.x, this.player.position.z);
@@ -1852,6 +1933,122 @@ class GameWorld {
       this.player.position.z *= WALK_RADIUS / radius;
     }
     this.pushOut(this.player.position, 0.5);
+  }
+
+  /** Tap a planet to fly to it; tap the ground to walk there. */
+  private handleWorldTaps() {
+    let tap = this.input.consumeWorldTap();
+    while (tap) {
+      const rect = this.canvas.getBoundingClientRect();
+      const x = tap.x - rect.left;
+      const y = tap.y - rect.top;
+      if (this.mode === "space") {
+        const hit = this.scene.pick(x, y, (m) => m.name.startsWith("body-") || m.name.startsWith("atmosphere-"));
+        const id = hit?.pickedMesh?.name.replace(/^(body|atmosphere)-/, "") as DestinationId | undefined;
+        if (id && DESTINATION_BY_ID[id]) this.engageAutopilot(id);
+      } else if (this.mode === "surface" && this.player) {
+        const hit = this.scene.pick(x, y, (m) => m.name === "textured-surface");
+        if (hit?.pickedPoint) {
+          const p = hit.pickedPoint;
+          const r = Math.hypot(p.x, p.z);
+          const target = r > WALK_RADIUS ? new Vector3(p.x * (WALK_RADIUS / r), 0, p.z * (WALK_RADIUS / r)) : new Vector3(p.x, 0, p.z);
+          this.walkTarget = target;
+          this.ensureWalkMarker();
+          this.walkMarker!.position.set(target.x, (hit.pickedPoint.y ?? 0) + 0.06, target.z);
+          haptic("light");
+        }
+      }
+      tap = this.input.consumeWorldTap();
+    }
+  }
+
+  private engageAutopilot(id: DestinationId) {
+    if (this.mode !== "space" || !this.player) return;
+    this.autopilot = id;
+    haptic("light");
+    this.flash(`AUTOPILOT · COURSE FOR ${DESTINATION_BY_ID[id].name.toUpperCase()}`, 1.6);
+  }
+
+  private ensureWalkMarker() {
+    if (this.walkMarker && !this.walkMarker.isDisposed()) return;
+    const ring = MeshBuilder.CreateTorus("walk-marker", { diameter: 1.1, thickness: 0.06, tessellation: 32 }, this.scene);
+    ring.material = unlit(this.scene, "walk-marker-mat", new Color3(0.4, 2.2, 2.4));
+    ring.parent = this.root;
+    ring.isPickable = false;
+    noShadow(ring);
+    this.walkMarker = ring;
+  }
+
+  /** Where the player should head next, for the guide arrow. */
+  private objectivePoint(): Vector3 | null {
+    if (!this.player) return null;
+    if (this.mode === "space") {
+      if (this.autopilot) return DESTINATION_BY_ID[this.autopilot].position;
+      const claim = this.conquest.activeClaim;
+      if (claim) return DESTINATION_BY_ID[claim.world].position;
+      let best: Vector3 | null = null;
+      let bestD = Number.POSITIVE_INFINITY;
+      for (const d of DESTINATIONS) {
+        if (this.conquest.owner[d.id] === "player") continue;
+        const dist = Vector3.Distance(this.player.position, d.position);
+        if (dist < bestD) {
+          bestD = dist;
+          best = d.position;
+        }
+      }
+      return best;
+    }
+    const s = this.surface;
+    if (!s) return null;
+    if (s.done) return s.ship.position;
+    const p = this.player.position;
+    const nearestOf = (list: Vector3[]) => list.sort((a, b) => Vector3.DistanceSquared(a, p) - Vector3.DistanceSquared(b, p))[0] ?? null;
+    switch (s.dest.mission) {
+      case "salvage":
+        return this.collectibles.length ? nearestOf(this.collectibles.map((c) => c.position)) : s.ship.position;
+      case "pearls":
+        return nearestOf(this.collectibles.map((c) => c.position));
+      case "tribute":
+        return this.collectibles.length ? nearestOf(this.collectibles.map((c) => c.position)) : s.world.city?.envoy.root.position ?? null;
+      case "braces":
+      case "beacons":
+        return this.survivalTimer > 0 ? null : nearestOf(this.buildSites.filter((b) => !b.built).map((b) => b.position));
+      case "survey":
+        return nearestOf((s.world.survey ?? []).filter((t) => !this.surveyed.has(t.name)).map((t) => t.position()));
+      default:
+        return nearestOf(this.hostiles.filter((h) => this.hostileAlive(h)).map((h) => h.root.position));
+    }
+  }
+
+  /** A glowing chevron at the player's feet that points to the next objective. */
+  private updateGuide(dt: number) {
+    if (!this.player || (this.mode !== "space" && this.mode !== "surface")) {
+      this.guide?.setEnabled(false);
+      return;
+    }
+    if (!this.guide || this.guide.isDisposed()) {
+      const arrow = MeshBuilder.CreateDisc("guide-arrow", { radius: 0.5, tessellation: 3 }, this.scene);
+      arrow.material = unlit(this.scene, "guide-mat", new Color3(2.2, 1.2, 0.4));
+      (arrow.material as ReturnType<typeof unlit>).alpha = 0.85;
+      arrow.parent = this.root;
+      arrow.isPickable = false;
+      noShadow(arrow);
+      this.guide = arrow;
+    }
+    const target = this.objectivePoint();
+    const p = this.player.position;
+    const flat = target ? new Vector3(target.x - p.x, 0, target.z - p.z) : null;
+    const show = !!flat && flat.length() > (this.mode === "space" ? 9 : 3.5);
+    this.guide.setEnabled(show);
+    if (!show || !flat) return;
+    const dir = flat.normalize();
+    const ring = this.mode === "space" ? 3.4 : 1.7;
+    const pulse = 1 + Math.sin(this.time * 5) * 0.08;
+    this.guide.position.set(p.x + dir.x * ring, (this.mode === "space" ? p.y : 0.08), p.z + dir.z * ring);
+    // Disc faces +Z; lay it flat and point its tip (local +X) along the direction.
+    this.guide.rotation.set(Math.PI / 2, -Math.atan2(dir.z, dir.x), 0);
+    this.guide.scaling.set(pulse * (this.mode === "space" ? 1.6 : 1), 0.7 * (this.mode === "space" ? 1.6 : 1), 1);
+    void dt;
   }
 
   private nearShip(range = 6) {
@@ -1896,6 +2093,12 @@ class GameWorld {
         break;
       case "tribute":
         prompt = this.flowTribute(interact);
+        break;
+      case "pearls":
+        prompt = this.flowPearls(interact);
+        break;
+      case "survey":
+        prompt = this.flowSurvey(interact);
         break;
       case "braces":
         prompt = this.flowSites("UNDERCAVE BRACES", "E / DEPLOY UNDERCAVE BRACE", interact, delta, "brace");
@@ -1974,6 +2177,56 @@ class GameWorld {
         this.flash("DRIVE RESTORED · AURELIA CLAIMED", 2.6);
       }
       return "E / INSTALL CELLS · RAISE THE STANDARD";
+    }
+    return null;
+  }
+
+  private flowPearls(interact: boolean) {
+    const s = this.surface!;
+    const wrap = this.collectibles.map((node) => ({ node, position: node.position }));
+    const { best, distance } = this.nearest(wrap);
+    this.ui.status.textContent = s.done ? "ATOLL CLAIMED" : `PEARLS ${this.salvage} / 3`;
+    if (best && distance < 2.4 && !s.done) {
+      if (interact) {
+        this.collectibles = this.collectibles.filter((c) => c !== best.node);
+        best.node.dispose(false, true);
+        this.salvage += 1;
+        this.audio.play("salvage");
+        this.flash(`PEARL ${this.salvage} RECOVERED`);
+        if (this.salvage === 3) {
+          this.completeMission();
+          this.flash("PEARLS OF THE ATOLL · PELAGIA CLAIMED", 2.8);
+        }
+      }
+      return "E / LIFT THE PEARL FROM THE CLAM";
+    }
+    return null;
+  }
+
+  private surveyed = new Set<string>();
+
+  private flowSurvey(interact: boolean) {
+    const s = this.surface!;
+    const targets = s.world.survey ?? [];
+    this.ui.status.textContent = s.done ? "SURVEY COMPLETE" : `SPECIES SCANNED ${this.surveyed.size} / ${targets.length}`;
+    if (s.done || !this.player) return null;
+    const p = this.player.position;
+    for (const target of targets) {
+      if (this.surveyed.has(target.name)) continue;
+      const pos = target.position();
+      // Horizontal distance: flocks overhead count when the explorer stands beneath them.
+      if (Math.hypot(pos.x - p.x, pos.z - p.z) < 9) {
+        if (interact) {
+          this.surveyed.add(target.name);
+          this.audio.play("salvage");
+          this.flash(`SPECIES LOGGED: ${target.name}`, 2);
+          if (this.surveyed.size === targets.length) {
+            this.completeMission();
+            this.flash("SURVEY COMPLETE · VERDANCE CLAIMED", 2.8);
+          }
+        }
+        return `E / SCAN ${target.name}`;
+      }
     }
     return null;
   }
@@ -2097,6 +2350,7 @@ class GameWorld {
     for (const event of this.conquest.drainEvents() as SimEvent[]) {
       switch (event.type) {
         case "claimed":
+          haptic("warning");
           this.alert(`VORTHAK CLAIMED ${DESTINATION_BY_ID[event.world].name.toUpperCase()}`, "warn", 7);
           this.audio.play("impact");
           break;
@@ -2145,7 +2399,7 @@ class GameWorld {
     this.ui.endTitle.innerHTML = won ? "DOMINION<br/><em>ESTABLISHED</em>" : "VORTHAK<br/><em>SUPREMACY</em>";
     const mine = DESTINATIONS.filter((d) => this.conquest.owner[d.id] === "player").map((d) => d.name);
     const theirs = DESTINATIONS.filter((d) => this.conquest.owner[d.id] === "rival").map((d) => d.name);
-    this.ui.endStamp.innerHTML = `<b>${won ? mine.join(" · ") : theirs.join(" · ")}</b><span>${won ? "OPEN SKIES" : "VORTHAK"} · ${won ? mine.length : theirs.length} OF 6 WORLDS</span>`;
+    this.ui.endStamp.innerHTML = `<b>${won ? mine.join(" · ") : theirs.join(" · ")}</b><span>${won ? "OPEN SKIES" : "VORTHAK"} · ${won ? mine.length : theirs.length} OF ${DESTINATIONS.length} WORLDS</span>`;
     this.ui.endCopy.textContent = won
       ? "Four worlds fly the Open Skies standard. The Lumen sing your name and the Vorthak forge has gone cold. The Wanderlight system is yours."
       : "The Vorthak fleet now holds four worlds and the lanes between them. Open Skies is driven from the system. Raise another fleet and try again.";
@@ -2196,8 +2450,10 @@ class GameWorld {
       this.stepSequence(dt);
       return;
     }
+    this.handleWorldTaps();
     if (this.mode === "space") this.updateSpace(dt);
     if (this.mode === "surface") this.updateSurface(dt);
+    this.updateGuide(dt);
     this.updateHud();
 
     if (this.player && this.mode === "space") {
@@ -2234,7 +2490,9 @@ export async function createGameScene(engine: Engine, canvas: HTMLCanvasElement)
   const camera = new ArcRotateCamera("flight-camera", -Math.PI / 2, 1.05, 28, Vector3.Zero(), scene);
   camera.minZ = 0.1;
   camera.maxZ = 2400;
-  camera.fov = 0.7;
+  // Fix the horizontal field of view: wide phones see more to the sides instead of a narrow letterbox.
+  camera.fovMode = ArcRotateCamera.FOVMODE_HORIZONTAL_FIXED;
+  camera.fov = 1.1;
   camera.lowerRadiusLimit = 10;
   camera.upperRadiusLimit = 40;
   camera.inputs.clear();

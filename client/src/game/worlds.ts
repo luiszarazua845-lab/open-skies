@@ -20,6 +20,7 @@ import {
 } from "./realism";
 import { getRig, createShip } from "./ship";
 import { createLava, createOcean } from "./water";
+import { createFlock, createHerd, createSeaLife, plantForest, scatterGrass } from "./life";
 import { SKY_PRESETS, createPhysicalSky, type PhysicalSky, type SkyParams } from "./sky";
 
 export type LightPreset = {
@@ -58,6 +59,8 @@ export type SurfaceWorld = {
   fortress?: VorthakFortress;
   /** Gameplay camera tilt from vertical (higher = flatter, shows more skyline). */
   cameraBeta: number;
+  /** Living things the explorer can scan (survey missions). */
+  survey?: Array<{ name: string; position(): Vector3 }>;
   /** Strobing lightning etc. */
   update(dt: number, t: number, player: Vector3 | null): void;
 };
@@ -641,12 +644,27 @@ const thalassa: Builder = (ctx, dest) => {
 
   const city = buildLumenCity(ctx.scene, ctx.root);
   const pad = city.padCenter.clone();
+
+  // Life on the island: palm groves and broadleaf trees on the shore, grass, seabirds, whales offshore.
+  const thalassaHeight = (x: number, z: number) => {
+    const d = island(x, z);
+    return -4.2 * smoothstep(0.78, 1.02, d);
+  };
+  const clearOfCity = (x: number, z: number) =>
+    city.obstacles.every((o) => Math.hypot(x - o.x, z - o.z) > o.r + 2.5) && Math.hypot(x - pad.x, z - pad.z) > 8 && Math.hypot(x - city.plaza.x, z - city.plaza.z) > 9;
+  const treeObstacles = plantForest(ctx.scene, ctx.root, {
+    count: 110, seed: 5, kinds: ["palm", "broadleaf"], minR: 12, maxR: 70, center: new Vector3(0, 0, 14),
+    heightAt: thalassaHeight, where: (x, z) => island(x, z) < 0.9 && clearOfCity(x, z) && Math.hypot(x, z) > 20,
+  });
+  scatterGrass(ctx.scene, ctx.root, { count: 700, radius: 30, seed: 3, heightAt: () => 0, where: (x, z) => clearOfCity(x, z) && island(x, z) < 0.85, flowers: true });
+  const seabirds = createFlock(ctx.scene, ctx.root, { name: "SEABIRDS", count: 12, center: new Vector3(-10, 0, 0), radius: 22, height: 13, color: "#f2f2ee", wing: "#d8dcdc" });
+  const sea = createSeaLife(ctx.scene, ctx.root, { waterLevel, isDeep: (x, z) => island(x, z) > 1.25, center: new Vector3(0, 0, 14), minR: 70, maxR: 140, whales: 2, fish: 8 });
   return {
     padCenter: pad,
     shipYaw: -0.5,
     spawn: new Vector3(pad.x - 3.4, 0, pad.z - 5.6),
     missionSpots: [new Vector3(-19, 0, 3), new Vector3(4, 0, -15), new Vector3(18, 0, -2)],
-    obstacles: city.obstacles,
+    obstacles: [...city.obstacles, ...treeObstacles],
     skyMeshes: [sky],
     dustColor: new Color3(0.78, 0.74, 0.62),
     airless: false,
@@ -657,6 +675,8 @@ const thalassa: Builder = (ctx, dest) => {
     cameraBeta: 1.24,
     update(dt, t) {
       city.update(dt, t);
+      seabirds.update(dt, t);
+      sea.update(dt);
     },
   };
 };
@@ -830,7 +850,178 @@ const kyros: Builder = (ctx, dest) => {
   };
 };
 
-const BUILDERS: Record<Destination["id"], Builder> = { aurelia, ax44, tght5, thalassa, nereid, kyros };
+// ---------------------------------------------------------------------------
+// Verdance: a living world of meadows, forests and coast, with herds and whales
+// ---------------------------------------------------------------------------
+
+const verdance: Builder = (ctx) => {
+  const sunDirection = new Vector3(-0.45, -0.62, 0.64).normalize();
+  const atmo = physicalSky(ctx, "verdance-sky", sunDirection, SKY_PRESETS.verdance, { sun: 4.4, ambient: 0.6, env: 0.9, fogDensity: 0.0042 });
+  const waterLevel = -1.2;
+  // Coast runs ahead of the camera (north), forested hills rise behind and to the sides.
+  const coast = (x: number, z: number) => Math.hypot(x / 110, (z + 40) / 88) + (fbm(x * 0.02 + 3, z * 0.02, 3, 9) - 0.5) * 0.3;
+  const heightAt = (x: number, z: number) => {
+    const r = Math.hypot(x, z);
+    const shore = smoothstep(0.86, 1.04, coast(x, z));
+    const hillMask = smoothstep(22, 62, r) * (0.35 + 0.65 * smoothstep(15, -35, z));
+    const hills = hillMask * (fbm(x * 0.03, z * 0.03, 5, 19) * 16 + ridged(x * 0.014, z * 0.014, 4, 7) * 18);
+    const meadow = (fbm(x * 0.08, z * 0.08, 3, 5) - 0.5) * 0.3 * smoothstep(10, 22, r);
+    return (hills + meadow) * (1 - shore) - shore * 5.5;
+  };
+  const sand = new Color3(0.95, 0.88, 0.7);
+  const seabed = new Color3(0.4, 0.62, 0.6);
+  const ground = createTerrain(ctx.scene, "textured-surface", 480, 480, 260, heightAt, (_x, _z, h) => {
+    if (h > 0.2) return Color3.White();
+    if (h > -0.6) return Color3.Lerp(sand, Color3.White(), smoothstep(-0.3, 0.2, h));
+    return Color3.Lerp(seabed, sand, smoothstep(-3, -0.6, h));
+  });
+  ground.parent = ctx.root;
+  ground.material = grassMaterial(ctx.scene, 70);
+  noShadow(ground);
+  const ocean = createOcean(ctx.scene, {
+    size: 2000, level: waterLevel, deep: new Color3(0.01, 0.09, 0.18), shallow: new Color3(0.05, 0.38, 0.42),
+    skyHorizon: atmo.horizon, skyZenith: atmo.zenith, sunDirection: sunDirection.scale(-1), sunColor: atmo.sunTint,
+    fogColor: atmo.horizon, fogDensity: 0.0042, opacity: 0.88, choppy: 1,
+  });
+  ocean.parent = ctx.root;
+
+  const pad = new Vector3(0, 0, -6);
+  const nearPad = (x: number, z: number) => Math.hypot(x - pad.x, z - pad.z) < 8;
+  // Forested hills, plus a few lone trees in the meadow for shade and scale.
+  plantForest(ctx.scene, ctx.root, {
+    count: 340, seed: 11, kinds: ["broadleaf", "conifer"], minR: 26, maxR: 130, heightAt,
+    where: (x, z, h) => h > 0.4 && coast(x, z) < 0.9,
+  });
+  const meadowTrees = plantForest(ctx.scene, ctx.root, {
+    count: 9, seed: 4, kinds: ["broadleaf"], minR: 12, maxR: 24, heightAt,
+    where: (x, z) => !nearPad(x, z) && Math.abs(x) > 4,
+    scale: 1.3,
+  });
+  scatterGrass(ctx.scene, ctx.root, { count: 1600, radius: 34, seed: 9, heightAt, where: (x, z, h) => h > -0.1 && !nearPad(x, z), flowers: true });
+
+  const walkable = (x: number, z: number) => Math.hypot(x, z) < 26 && heightAt(x, z) > -0.3 && !nearPad(x, z);
+  const browsers = createHerd(ctx.scene, ctx.root, { name: "TALL BROWSERS", species: "browser", count: 5, center: new Vector3(12, 0, 10), radius: 8, heightAt, walkable });
+  const runners = createHerd(ctx.scene, ctx.root, { name: "STRIPED RUNNERS", species: "runner", count: 7, center: new Vector3(-13, 0, 6), radius: 9, heightAt, walkable });
+  const gliders = createFlock(ctx.scene, ctx.root, { name: "SKY GLIDERS", count: 14, center: new Vector3(2, 0, 16), radius: 16, height: 12, color: "#e9e3d6", wing: "#6b5a46" });
+  const sea = createSeaLife(ctx.scene, ctx.root, {
+    waterLevel, isDeep: (x, z) => heightAt(x, z) < -4, center: new Vector3(0, 0, 40), minR: 60, maxR: 150, whales: 3, fish: 10,
+  });
+  return {
+    padCenter: pad,
+    shipYaw: 0.3,
+    spawn: new Vector3(pad.x - 3.4, 0, pad.z - 5.6),
+    missionSpots: [],
+    obstacles: meadowTrees,
+    skyMeshes: [atmo.mesh],
+    dustColor: new Color3(0.55, 0.52, 0.4),
+    airless: false,
+    flashColor: "#f4fbff",
+    sunDirection,
+    flagPoint: new Vector3(pad.x + 7, 0, pad.z + 2),
+    cameraBeta: 1.22,
+    survey: [
+      { name: "TALL BROWSERS", position: () => browsers.center() },
+      { name: "STRIPED RUNNERS", position: () => runners.center() },
+      { name: "SKY GLIDERS", position: () => gliders.center() },
+    ],
+    update(dt, t, player) {
+      browsers.update(dt, t, player);
+      runners.update(dt, t, player);
+      gliders.update(dt, t);
+      sea.update(dt);
+    },
+  };
+};
+
+// ---------------------------------------------------------------------------
+// Pelagia: a tropical atoll in a turquoise lagoon, sea turtles and reef life
+// ---------------------------------------------------------------------------
+
+const pelagia: Builder = (ctx) => {
+  const sunDirection = new Vector3(-0.35, -0.8, 0.48).normalize();
+  const atmo = physicalSky(ctx, "pelagia-sky", sunDirection, SKY_PRESETS.pelagia, { sun: 5.0, ambient: 0.65, env: 1.0, fogDensity: 0.004 });
+  const waterLevel = -0.9;
+  const heightAt = (x: number, z: number) => {
+    const r = Math.hypot(x, z);
+    const wobble = (fbm(x * 0.05 + 4, z * 0.05 - 2, 3, 3) - 0.5) * 8;
+    const island = 1 - smoothstep(25, 34, r + wobble);
+    const dunes = fbm(x * 0.06, z * 0.06, 3, 15) * 1.4 * smoothstep(20, 6, r);
+    // Reef shelf: shallow lagoon out to ~65 m, then the drop-off.
+    const shelf = -0.7 - smoothstep(34, 62, r) * 1.6 - smoothstep(62, 78, r) * 9;
+    let h = island > 0 ? Math.max(shelf, island * (0.45 + dunes) - (1 - island) * 1.2) : shelf;
+    // A ring of small islets on the reef.
+    const islet = fbm(x * 0.04 + 9, z * 0.04 + 1, 4, 77);
+    if (r > 44 && r < 66 && islet > 0.66) h = Math.max(h, (islet - 0.66) * 30 - 0.4);
+    return h;
+  };
+  const sand = new Color3(1.25, 1.15, 0.9);
+  const green = new Color3(0.62, 0.95, 0.48);
+  const ground = createTerrain(ctx.scene, "textured-surface", 480, 480, 260, heightAt, (x, z, h) => {
+    if (h > 0.25) return Color3.Lerp(sand, green, smoothstep(14, 6, Math.hypot(x, z)) * smoothstep(0.4, 0.9, h));
+    if (h > -0.5) return sand;
+    // Coral patches on the reef shelf, seen through the clear water.
+    const coral = fbm(x * 0.12, z * 0.12, 3, 41);
+    const tint = coral > 0.62 ? new Color3(1.1, 0.55, 0.6) : coral < 0.38 ? new Color3(0.5, 0.95, 0.9) : new Color3(1.05, 1.0, 0.82);
+    return Color3.Lerp(new Color3(0.25, 0.45, 0.55), tint, smoothstep(-6, -0.8, h));
+  });
+  ground.parent = ctx.root;
+  ground.material = naturalSurface(ctx.scene, "ground", assets.terrain.california, new Color3(1, 1, 1), 30, 0.9);
+  noShadow(ground);
+  const ocean = createOcean(ctx.scene, {
+    size: 2000, level: waterLevel, deep: new Color3(0.0, 0.12, 0.26), shallow: new Color3(0.08, 0.62, 0.62),
+    skyHorizon: atmo.horizon, skyZenith: atmo.zenith, sunDirection: sunDirection.scale(-1), sunColor: atmo.sunTint,
+    fogColor: atmo.horizon, fogDensity: 0.004, opacity: 0.72, choppy: 0.6,
+  });
+  ocean.parent = ctx.root;
+
+  const pad = new Vector3(0, 0, -4);
+  const nearPad = (x: number, z: number) => Math.hypot(x - pad.x, z - pad.z) < 8;
+  const pools = [new Vector3(-17, 0, -8), new Vector3(18, 0, 4), new Vector3(5, 0, 19)];
+  const nearPool = (x: number, z: number) => pools.some((p) => Math.hypot(x - p.x, z - p.z) < 4);
+  const palms = plantForest(ctx.scene, ctx.root, {
+    count: 120, seed: 21, kinds: ["palm"], minR: 6, maxR: 70, heightAt,
+    where: (x, z, h) => h > 0.3 && !nearPad(x, z) && !nearPool(x, z),
+    scale: 1.15,
+  });
+  scatterGrass(ctx.scene, ctx.root, { count: 500, radius: 16, seed: 7, heightAt, where: (x, z, h) => h > 0.5 && !nearPad(x, z), tint: "#a7c25a" });
+  // Tide pools hold the pearls: clear water over pale sand.
+  const poolMat = pbr(ctx.scene, "tide-pool", new Color3(0.2, 0.55, 0.6), { roughness: 0.05, alpha: 0.75, clearCoat: 1 });
+  for (const p of pools) {
+    const pool = MeshBuilder.CreateDisc("tide-pool", { radius: 2.4, tessellation: 28 }, ctx.scene);
+    pool.rotation.x = Math.PI / 2;
+    pool.position.set(p.x, heightAt(p.x, p.z) + 0.04, p.z);
+    pool.parent = ctx.root;
+    pool.material = poolMat;
+    noShadow(pool);
+  }
+  const walkable = (x: number, z: number) => Math.hypot(x, z) < 27 && heightAt(x, z) > -0.4 && !nearPad(x, z);
+  const turtles = createHerd(ctx.scene, ctx.root, { name: "SEA TURTLES", species: "turtle", count: 6, center: new Vector3(4, 0, -18), radius: 8, heightAt, walkable });
+  const birds = createFlock(ctx.scene, ctx.root, { name: "FRIGATEBIRDS", count: 16, center: new Vector3(0, 0, 10), radius: 24, height: 12, color: "#2a2a2e", wing: "#1c1c20" });
+  const sea = createSeaLife(ctx.scene, ctx.root, {
+    waterLevel, isDeep: (x, z) => heightAt(x, z) < -1.5, center: Vector3.Zero(), minR: 40, maxR: 140, whales: 2, fish: 14,
+  });
+  return {
+    padCenter: pad,
+    shipYaw: -0.4,
+    spawn: new Vector3(pad.x - 3.4, 0, pad.z - 5.6),
+    missionSpots: pools.map((p) => new Vector3(p.x, heightAt(p.x, p.z), p.z)),
+    obstacles: palms,
+    skyMeshes: [atmo.mesh],
+    dustColor: new Color3(0.9, 0.84, 0.66),
+    airless: false,
+    flashColor: "#f4fbff",
+    sunDirection,
+    flagPoint: new Vector3(pad.x + 7, 0, pad.z + 3),
+    cameraBeta: 1.2,
+    update(dt, t, player) {
+      turtles.update(dt, t, player);
+      birds.update(dt, t);
+      sea.update(dt);
+    },
+  };
+};
+
+const BUILDERS: Record<Destination["id"], Builder> = { aurelia, ax44, tght5, thalassa, nereid, kyros, verdance, pelagia };
 
 export function buildSurfaceWorld(ctx: WorldCtx, dest: Destination): SurfaceWorld {
   void WHITE;

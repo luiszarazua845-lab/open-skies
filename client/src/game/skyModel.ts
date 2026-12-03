@@ -31,6 +31,17 @@ export const SKY_PRESETS = {
     rayleighHeight: 8e3, mieHeight: 1.2e3, mieG: 0.76, sunIntensity: 22, brightness: 1.0,
     cloudCoverage: 0.46, cloudColor: new Color3(1, 1, 1), cloudHeight: 2200, cloudDensity: 1, ground: new Color3(0.2, 0.3, 0.36),
   },
+  verdance: {
+    rayleigh: [5.8e-6, 13.5e-6, 22.0e-6], mieScatter: [14e-6, 14e-6, 13e-6], mieExtinct: [15e-6, 15e-6, 15e-6],
+    rayleighHeight: 8e3, mieHeight: 1.2e3, mieG: 0.76, sunIntensity: 22, brightness: 1.0,
+    cloudCoverage: 0.42, cloudColor: new Color3(1, 1, 1), cloudHeight: 2000, cloudDensity: 1.1, ground: new Color3(0.2, 0.32, 0.2),
+  },
+  pelagia: {
+    // Clean maritime air: deep blue overhead, bright cumulus over warm water.
+    rayleigh: [5.2e-6, 13.0e-6, 24.0e-6], mieScatter: [10e-6, 11e-6, 12e-6], mieExtinct: [11e-6, 11e-6, 12e-6],
+    rayleighHeight: 8.5e3, mieHeight: 1.0e3, mieG: 0.78, sunIntensity: 22, brightness: 1.05,
+    cloudCoverage: 0.36, cloudColor: new Color3(1, 1, 1), cloudHeight: 1500, cloudDensity: 1.2, ground: new Color3(0.2, 0.45, 0.5),
+  },
   nereid: {
     rayleigh: [4.2e-6, 10.5e-6, 19.0e-6], mieScatter: [42e-6, 44e-6, 48e-6], mieExtinct: [46e-6, 47e-6, 50e-6],
     rayleighHeight: 8e3, mieHeight: 1.6e3, mieG: 0.82, sunIntensity: 22, brightness: 1.1,
