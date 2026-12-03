@@ -7,6 +7,7 @@
     "dev": "vite --host",
     "check": "tsc --noEmit",
     "build": "vite build",
+    "build:web": "WEB_SINGLE=1 WEB_OUT=../dist/web vite build",
     "preview": "vite preview --host",
     "ios:add": "cap add ios",
     "ios:sync": "npm run build && cap sync ios",

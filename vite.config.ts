@@ -9,5 +9,14 @@ export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
   resolve: { alias: { '@': path.resolve(import.meta.dirname, 'client/src') } },
-  build: { outDir: path.resolve(import.meta.dirname, 'dist/public'), emptyOutDir: true },
+  build: {
+    outDir: process.env.WEB_OUT ?? path.resolve(import.meta.dirname, 'dist/public'),
+    emptyOutDir: true,
+    // `npm run build:web` makes one script and stylesheet with fixed names, so a web host keeps a handful
+    // of files that each new release overwrites (the default build splits Babylon's shaders into ~150 chunks).
+    rollupOptions: process.env.WEB_SINGLE
+      ? { output: { inlineDynamicImports: true, entryFileNames: 'assets/open-skies.js', assetFileNames: 'assets/open-skies[extname]' } }
+      : undefined,
+    chunkSizeWarningLimit: 6000,
+  },
 });
